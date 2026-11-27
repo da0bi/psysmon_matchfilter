@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+*.egg-info/
+dist/
+build/
+.venv/
+*.h5
+*.mseed
+*.npz
+*.png
+*.csv
+!docs/**
