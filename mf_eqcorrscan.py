@@ -27,6 +27,7 @@ Key Parity & Safety Guards:
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -46,6 +47,27 @@ from .mf_utils import (
 )
 
 logger = logging.getLogger('psysmon.packages.psysmon_matchfilter')
+
+
+def _prune_empty_parties_dir(remove_root: bool = True) -> None:
+    ''' Prune empty ./.parties/<year>/<julday> directories left behind by
+    upstream EQcorrscan Tribe._detect_serial when save_progress=False.
+    Never removes any directory containing files.
+    '''
+    root = os.path.join(os.getcwd(), '.parties')
+    if not os.path.isdir(root):
+        return
+    try:
+        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
+            if dirpath == root and not remove_root:
+                continue
+            try:
+                if not os.listdir(dirpath):
+                    os.rmdir(dirpath)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -230,18 +252,22 @@ def scan_mfd_eqcorrscan(
             eqc_thr_type = 'MAD'
             eqc_thr = float(mad_multiplier)
 
-        eqc_dets = eqc_match_filter(
-            template_names=[entry.template_id],
-            template_list=[tpl_stream],
-            st=st_work.copy(),
-            threshold=eqc_thr,
-            threshold_type=eqc_thr_type,
-            trig_int=float(trig_int_sec),
-            plot=False,
-            cores=max(1, int(cores)),
-            xcorr_func='fftw',
-            concurrency='concurrent',
-        )
+        parties_existed = os.path.isdir(os.path.join(os.getcwd(), '.parties'))
+        try:
+            eqc_dets = eqc_match_filter(
+                template_names=[entry.template_id],
+                template_list=[tpl_stream],
+                st=st_work.copy(),
+                threshold=eqc_thr,
+                threshold_type=eqc_thr_type,
+                trig_int=float(trig_int_sec),
+                plot=False,
+                cores=max(1, int(cores)),
+                xcorr_func='fftw',
+                concurrency='concurrent',
+            )
+        finally:
+            _prune_empty_parties_dir(remove_root=not parties_existed)
 
         known_arr = np.asarray(entry.known_event_times_utc, dtype=np.float64)
         out_dets: List[Dict[str, Any]] = []

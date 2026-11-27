@@ -16,4 +16,5 @@ build/
 *.csv
 *.log
 log/
+.parties/
 !docs/**
