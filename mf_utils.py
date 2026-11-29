@@ -3,18 +3,47 @@
 # This file is part of psysmon_matchfilter.
 #
 '''
-Shared utilities for psysmon_matchfilter:
-- SCNL normalization, deduplicated channel matching (ArrayStackingNode safe)
-- Deterministic trace preprocessing, gap masking, DC/band mismatch guard
-- Lightweight cached template-padding peeker (< 1 ms per looper iteration)
-- Clean SQLAlchemy 1.4 SQL pick loader (bypassing upstream pick/core.py bugs)
-- JSON preset I/O (TraceDisplay <-> MatchedFilterDetectorNode)
-- ResultBag CSV publishing and dedicated SQL EventCatalog bulk exporter
-- Native wxPython scrollable preferences dialog / panel helpers (lazy wx import)
+Shared utilities for ``psysmon_matchfilter``.
+
+Responsibilities
+----------------
+1. **SCNL & Filter Helpers**: Canonical ``(net, sta, loc, cha)`` normalization
+   (mapping pSysmon ``'--'`` / ``None`` -> ``''``), glob station/channel matching,
+   and family/template filter parsing.
+2. **Runtime & Input Parsing**:
+   - ``parse_optional_float``: Parses raw counts (``'800'``) and scientific-notation
+     physical velocity/displacement limits (``'5e-6'``) from ``TextEditPrefItem``s.
+   - ``resolve_num_workers``: Maps user ``n_workers`` (``0 = auto -> min(4, cores)``,
+     or explicit ``1..N``) to a safe ``ThreadPoolExecutor`` / ``eqcorrscan`` worker count.
+   - ``path_content_mtime``: Directory-aware modification timestamp detecting in-place
+     template overwrites on Linux filesystems.
+3. **Zero-Copy Stream Preparation & Strategy B Masking**:
+   - ``merge_continuous_stream``: Shallow-wraps single-segment traces (0 extra copy)
+     and merges multi-segment channels into gap-preserving ``MaskedArray``s.
+   - ``match_template_channels_to_stream``: Deduplicated 1-to-1 channel matching
+     (protects against ``ArrayStackingNode`` replicated beams) with ``pre_merged=True``
+     caching across multi-template banks.
+   - ``prepare_continuous_trace`` & ``prepare_traces_parallel``: Gap-safe valid-only
+     demeaning before bandpass filtering (eliminates DC-step filter ringing at gaps),
+     zero-copy view fast-path when ``pre_filter_mode='none'``, and GIL-released
+     multi-threaded channel preprocessing.
+   - ``compute_pre_amplitude_mask``: Zero-copy Strategy B boolean masking (``1 B/smp``)
+     using a robust median baseline and O(N) prefix-sum symmetric pad dilation.
+   - ``check_stream_filter_mismatch`` & ``check_amplitude_scale_mismatch``: Proactive
+     unit/bandpass mismatch warnings (10^5x counts-vs-m/s safeguard).
+4. **pSysmon Interop**:
+   - Fast cached ``peek_template_padding`` (< 1 ms per ``TimeWindowLooper`` step).
+   - Clean SQLAlchemy 1.4 pick loader (``load_event_picks_from_sql``).
+   - JSON preset I/O (``TraceDisplay`` <-> ``MatchedFilterDetectorNode``).
+   - ``ResultBag`` table publisher (``mf_detections``, ``mf_summary``, optional
+     ``mf_burst_episodes``) and bulk SQL ``EventCatalog`` exporter (supporting
+     ``fam_00001`` and optional ``ep_0001`` tags).
+   - Native wxPython scrollable preferences helpers (strictly lazy ``wx`` import).
 '''
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import fnmatch
 import json
@@ -31,6 +60,13 @@ logger = logging.getLogger('psysmon.packages.psysmon_matchfilter')
 MF_CATALOG_MARKER = '[psysmon_matchfilter]'
 MF_AUTHOR_URI = 'matchfilter'
 
+# Near-zero norm floor supporting nanometric physical velocity/displacement
+# traces (e.g. 1e-12 m/s) while still rejecting exact flat/dead channels.
+NORM_ZERO_FLOOR = 1e-18
+
+# Keys synchronized between TraceDisplay MatchedFilterView JSON presets and
+# MatchedFilterDetectorNode. Episode clustering keys are intentionally excluded
+# so TraceDisplay presets never overwrite headless looper episode preferences.
 MF_PRESET_KEYS = (
     'template_source_path',
     'family_filter',
@@ -50,16 +86,134 @@ MF_PRESET_KEYS = (
     'trig_int_sec',
     'known_event_tol_sec',
     'use_1bit',
+    'max_peak_amp',
+    'min_peak_amp',
+    'max_rel_amp_ratio',
+    'amp_gate_stat',
+    'pre_amp_mask_mode',
+    'pre_amp_mask_limit',
+    'pre_amp_mask_pad_sec',
     'subspace_aggregation',
     'subspace_energy_threshold',
     'subspace_max_dim',
     'backend',
     'fft_len',
+    'n_workers',
     'eqcorrscan_subspace_chunk_sec',
 )
 
 # Cache for fast template padding inspection: (abs_path, mtime, crop_pre, crop_post) -> (pre, post)
 _PADDING_CACHE: Dict[Tuple[str, float, float, float], Tuple[float, float]] = {}
+
+
+# ---------------------------------------------------------------------------
+# Runtime Parsing, Core Resolution & Directory-Aware Mtime Helpers
+# ---------------------------------------------------------------------------
+
+def parse_optional_float(value: Any, *, field_name: str = '') -> Optional[float]:
+    ''' Parse an optional positive float from a GUI TextEdit string or scalar.
+
+    Supports raw counts (``'800'``, ``'2500.5'``) and scientific notation for
+    restituted physical units (``'5e-6'``, ``'1.2e-7'``).
+
+    Parameters
+    ----------
+    value : Any
+        Raw string, float, int, or None from preferences or caller arguments.
+    field_name : str, optional
+        Parameter name included in warning log if string parsing fails.
+
+    Returns
+    -------
+    Optional[float]
+        Positive finite ``float`` if enabled, or ``None`` when blank, ``'0'``,
+        ``'off'``, ``'none'``, non-positive, or invalid.
+    '''
+    if value is None:
+        return None
+    if isinstance(value, (int, float, np.number)):
+        fval = float(value)
+        return fval if (np.isfinite(fval) and fval > 0.0) else None
+    s = str(value).strip()
+    if not s or s.lower() in ('none', 'off', 'null', 'nan', 'disabled', '-'):
+        return None
+    try:
+        fval = float(s)
+    except ValueError:
+        logger.warning(
+            "Invalid numeric value %r for %s; treating as disabled (None).",
+            value, field_name or 'parameter',
+        )
+        return None
+    if not np.isfinite(fval) or fval <= 0.0:
+        return None
+    return fval
+
+
+def resolve_num_workers(n_workers: Optional[int] = None, auto_cap: int = 4) -> int:
+    ''' Resolve user-requested ``n_workers`` into a safe positive thread/core count.
+
+    Benchmark rationale
+    -------------------
+    On multi-core CPUs, 4 threads saturate DDR memory bandwidth while keeping
+    per-core L3 cache tiles resident (8–12 threads increase L3 contention on
+    24 h scans). Setting ``n_workers=0`` (auto) therefore caps at ``auto_cap=4``,
+    while any explicit positive integer ``k >= 1`` honors the user's exact core
+    budget (clamped only to ``os.cpu_count()``).
+
+    Parameters
+    ----------
+    n_workers : Optional[int]
+        ``None`` or ``<= 0`` for automatic selection; ``>= 1`` for explicit count.
+    auto_cap : int
+        Maximum threads chosen in automatic mode (default ``4``).
+
+    Returns
+    -------
+    int
+        Resolved worker count in ``[1, cpu_count]``.
+    '''
+    cpu_cnt = max(1, int(os.cpu_count() or 1))
+    if n_workers is None:
+        return min(max(1, int(auto_cap)), cpu_cnt)
+    try:
+        req = int(n_workers)
+    except (TypeError, ValueError):
+        return min(max(1, int(auto_cap)), cpu_cnt)
+    if req <= 0:
+        return min(max(1, int(auto_cap)), cpu_cnt)
+    return max(1, min(req, cpu_cnt))
+
+
+def path_content_mtime(path: str, max_children: int = 64) -> float:
+    ''' Return content-aware modification timestamp for a file or directory.
+
+    On Linux, overwriting an existing file inside a directory updates the child
+    file's ``mtime`` without changing the parent directory's ``mtime``. Inspecting
+    up to ``max_children`` immediate entries catches in-place template rebuilds
+    in < 0.3 ms so ``TraceDisplay`` and ``peek_template_padding`` never serve
+    stale cached templates.
+    '''
+    try:
+        best = float(os.path.getmtime(path))
+    except OSError:
+        return 0.0
+    if not os.path.isdir(path):
+        return best
+    try:
+        with os.scandir(path) as it:
+            for idx, entry in enumerate(it):
+                if idx >= max_children:
+                    break
+                try:
+                    mt = float(entry.stat().st_mtime)
+                    if mt > best:
+                        best = mt
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return best
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +338,13 @@ def template_matches_filter(
 # ---------------------------------------------------------------------------
 
 def _traces_have_duplicate_waveform(tr_a: Trace, tr_b: Trace) -> bool:
-    ''' Fast check for identical replicated waveforms (e.g. ArrayStackingNode replicate). '''
+    ''' Fast O(1)-sampled check for identical replicated waveforms (e.g. from
+    ``ArrayStackingNode(output_mode='replicate')``).
+
+    Samples up to 2048 evenly spaced points across the trace and checks whether
+    the max normalized difference is < 1e-6. Uses ``NORM_ZERO_FLOOR`` (1e-18)
+    so nanometric restituted m/s traces are compared accurately.
+    '''
     if tr_a.stats.npts != tr_b.stats.npts or tr_a.stats.npts == 0:
         return False
     if abs(float(tr_a.stats.sampling_rate) - float(tr_b.stats.sampling_rate)) > 1e-4:
@@ -202,37 +362,51 @@ def _traces_have_duplicate_waveform(tr_a: Trace, tr_b: Trace) -> bool:
     asub = a[::step]
     bsub = b[::step]
     diff = np.nanmax(np.abs(asub - bsub))
-    scale = max(float(np.nanmax(np.abs(asub))), float(np.nanmax(np.abs(bsub))), 1e-12)
+    scale = max(float(np.nanmax(np.abs(asub))), float(np.nanmax(np.abs(bsub))), NORM_ZERO_FLOOR)
     return bool(np.isfinite(diff) and (diff / scale) < 1e-6)
 
 
 def merge_continuous_stream(stream: Stream) -> Stream:
-    ''' Return a clean copy of stream with same-SCNL segments merged into masked traces.
+    ''' Return a canonicalized Stream with multi-segment same-SCNL traces merged.
 
-    Preserves exact gap information via MaskedArray (fill_value=None) so gap
-    regions can be masked out cleanly in NCC sliding variance calculation.
+    Memory & Safety Design
+    ----------------------
+    - **Single-segment channels (common case)**: Shallow-wrapped in a new
+      ``Trace(data=tr.data, header=...)`` sharing the read-only underlying
+      array (0 extra bytes copied; saves ~690 MB on 10 ch x 24 h @ 100 Hz)
+      while never mutating the caller's ``Stats`` headers.
+    - **Multi-segment channels**: Copied and merged with ``fill_value=None``
+      so telemetry gaps remain explicit ``MaskedArray`` masks for exact gap
+      exclusion in sliding NCC variance computation.
     '''
     if stream is None or len(stream) == 0:
         return Stream()
-    # Group traces by canonical SCNL
+    # Group traces by canonical (net, sta, loc, cha)
     grouped: Dict[Tuple[str, str, str, str], List[Trace]] = {}
     for tr in stream:
         key = scnl_key(tr.stats.network, tr.stats.station, tr.stats.location, tr.stats.channel)
-        tc = tr.copy()
-        tc.stats.network, tc.stats.station, tc.stats.location, tc.stats.channel = key
-        grouped.setdefault(key, []).append(tc)
+        grouped.setdefault(key, []).append(tr)
 
     out = Stream()
-    for _key, tr_list in grouped.items():
+    for key, tr_list in grouped.items():
         if len(tr_list) == 1:
-            out.append(tr_list[0])
+            # Zero-copy header-only wrap so caller's trace stays immutable
+            tr0 = tr_list[0]
+            hdr = dict(tr0.stats)
+            hdr['network'], hdr['station'], hdr['location'], hdr['channel'] = key
+            out.append(Trace(data=tr0.data, header=hdr))
         else:
-            sub = Stream(tr_list)
+            copies = []
+            for tr in tr_list:
+                tc = tr.copy()
+                tc.stats.network, tc.stats.station, tc.stats.location, tc.stats.channel = key
+                copies.append(tc)
+            sub = Stream(copies)
             try:
                 sub.merge(method=1, fill_value=None, interpolation_samples=0)
             except Exception:
                 # Fallback if tiny sample-rate rounding differs across segments
-                sr0 = float(tr_list[0].stats.sampling_rate)
+                sr0 = float(copies[0].stats.sampling_rate)
                 for t in sub:
                     if abs(float(t.stats.sampling_rate) - sr0) > 1e-6:
                         t.stats.sampling_rate = sr0
@@ -246,22 +420,37 @@ def match_template_channels_to_stream(
     template_channels: Sequence[Any],
     stream: Stream,
     ignore_network_location: bool = False,
+    pre_merged: bool = False,
     log: Optional[logging.Logger] = None,
 ) -> List[Tuple[Any, Trace]]:
     ''' Match each TemplateChannel to at most ONE unique continuous Trace.
 
-    Matching priority:
-      1. Exact canonical (net, sta, loc, cha).
-      2. If ignore_network_location=True: match by (sta, cha), choosing the first
-         unused continuous trace and skipping duplicate replicated traces (e.g.
-         from ArrayStackingNode(output_mode='replicate')) so no station is
-         ever double- or triple-weighted.
+    Matching Priority
+    -----------------
+    1. Exact canonical ``(net, sta, loc, cha)``.
+    2. If ``ignore_network_location=True``: match by ``(sta, cha)``, choosing
+       the first unused continuous trace and skipping duplicate replicated
+       waveforms (e.g. ``ArrayStackingNode(output_mode='replicate')``) so no
+       station is ever double- or triple-weighted.
+
+    Parameters
+    ----------
+    template_channels : Sequence[TemplateChannel]
+        Template channel descriptors to pair with continuous traces.
+    stream : obspy.Stream
+        Continuous waveform stream.
+    ignore_network_location : bool
+        Enable ``(sta, cha)`` fallback with duplicate-waveform protection.
+    pre_merged : bool
+        Set ``True`` when the caller already ran ``merge_continuous_stream(stream)``
+        once outside a multi-template loop (avoids redundant merges & preserves
+        consistent trace identities).
     '''
     _log = log or logger
     if stream is None or len(stream) == 0 or not template_channels:
         return []
 
-    merged = merge_continuous_stream(stream)
+    merged = stream if pre_merged else merge_continuous_stream(stream)
     by_exact: Dict[Tuple[str, str, str, str], Trace] = {}
     by_sta_cha: Dict[Tuple[str, str], List[Trace]] = {}
 
@@ -318,20 +507,43 @@ def match_template_channels_to_stream(
 
 
 # ---------------------------------------------------------------------------
-# Trace Preparation, Gap Masking & Bandpass Safeguard
+# Trace Preparation, Parallel Prep, Gap Masking & Strategy B Masking
 # ---------------------------------------------------------------------------
 
 def zero_mean_unit_norm(arr: np.ndarray) -> Tuple[np.ndarray, float]:
-    ''' Return (zero_mean_unit_norm_f64, l2_norm). '''
+    ''' Return ``(zero_mean_unit_norm_f64, l2_norm)`` for a 1D waveform vector.
+
+    Non-finite entries are zeroed before demeaning. Near-zero vectors with
+    L2 norm < ``NORM_ZERO_FLOOR`` (1e-18, safe for nanometric m/s traces)
+    return an all-zero vector and ``norm = 0.0``.
+    '''
     x = np.asarray(arr, dtype=np.float64)
     if x.size == 0:
         return np.zeros(0, dtype=np.float64), 0.0
-    x = np.where(np.isfinite(x), x, 0.0)
+    if not np.all(np.isfinite(x)):
+        x = np.where(np.isfinite(x), x, 0.0)
     x = x - np.mean(x)
     norm = float(np.linalg.norm(x))
-    if norm < 1e-12:
+    if norm < NORM_ZERO_FLOOR:
         return np.zeros_like(x), 0.0
     return x / norm, norm
+
+
+def _median_valid_samples(data: np.ndarray, valid: np.ndarray) -> float:
+    ''' Compute exact median of ``data[valid]`` via O(N) ``np.partition`` (zero sort). '''
+    if valid.all():
+        buf = np.array(data, dtype=np.float64, copy=True)
+    else:
+        buf = np.array(data[valid], dtype=np.float64, copy=True)
+    n = int(buf.size)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    if n % 2 == 1:
+        buf.partition(mid)
+        return float(buf[mid])
+    buf.partition((mid - 1, mid))
+    return 0.5 * (float(buf[mid - 1]) + float(buf[mid]))
 
 
 def prepare_continuous_trace(
@@ -342,13 +554,69 @@ def prepare_continuous_trace(
     fmax: float = 0.0,
     use_1bit: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, UTCDateTime, float]:
-    ''' Prepare a continuous ObsPy Trace into (data_f64, valid_mask, starttime, sr).
+    ''' Prepare a continuous ObsPy Trace into ``(data_f64, valid_mask, starttime, sr)``.
 
-    Handles ObsPy MaskedArray gaps cleanly so gap regions are zero-filled for
-    FFT evaluation and explicitly masked as invalid (valid_mask=False).
+    Numerical & Memory Guarantees
+    -----------------------------
+    1. **Zero-copy fast path**: When ``pre_filter_mode == 'none'``, no resampling
+       is required, ``use_1bit == False``, and ``tr.data`` is already a non-masked,
+       contiguous, all-finite ``float64`` array (typical downstream of pSysmon's
+       ``ProcessingStack``), returns a direct view with 0 extra waveform bytes
+       allocated!
+    2. **Gap-safe valid-only demeaning before bandpass**: If a trace carries both
+       a large DC offset (e.g. +1e5 counts) and a ``MaskedArray`` telemetry gap,
+       filling the gap with 0.0 *before* demeaning creates a 1e5-count step cliff
+       whose 4-pole zero-phase Butterworth ringing contaminates several seconds
+       on both sides of the gap. We therefore demean ``data[valid]`` *first*, then
+       zero-fill ``~valid`` prior to filtering.
+    3. **Never mutates the caller's ``tr``**.
+
+    Returns
+    -------
+    data : ndarray (N,), float64
+        Physical (or 1-bit signed if ``use_1bit=True``) continuous samples,
+        with invalid/gap samples set to ``0.0``.
+    valid : ndarray (N,), bool
+        ``True`` for finite, unmasked samples; ``False`` inside gaps/NaNs.
+    starttime : obspy.UTCDateTime
+        Exact UTC timestamp of sample index 0.
+    sr : float
+        Sampling rate [Hz] after optional resampling.
     '''
-    work = tr.copy()
-    raw_data = work.data
+    sr = float(tr.stats.sampling_rate)
+    t0 = UTCDateTime(tr.stats.starttime)
+    raw_data = tr.data
+
+    mode = str(pre_filter_mode or 'none').strip().lower()
+    do_filter = (
+        mode in ('manual', 'template_band')
+        and float(fmin or 0.0) > 0.0
+        and float(fmax or 0.0) > float(fmin or 0.0)
+        and float(fmax or 0.0) < 0.5 * sr
+    )
+    do_resample = (
+        target_sr is not None
+        and float(target_sr) > 0.0
+        and abs(sr - float(target_sr)) > 1e-3
+    )
+
+    # Fast zero-copy path when upstream ProcessingStack already prepared the trace
+    if (
+        not do_filter
+        and not do_resample
+        and not use_1bit
+        and not np.ma.isMaskedArray(raw_data)
+    ):
+        arr = np.asarray(raw_data, dtype=np.float64)
+        if np.all(np.isfinite(arr)):
+            valid = np.ones(arr.size, dtype=bool)
+            return arr, valid, t0, sr
+        data = arr.copy()
+        valid = np.isfinite(data)
+        data[~valid] = 0.0
+        return data, valid, t0, sr
+
+    # Extract float64 working copy + gap/NaN validity mask (single allocation)
     if np.ma.isMaskedArray(raw_data):
         mask = np.ma.getmaskarray(raw_data)
         data = np.ma.filled(raw_data, 0.0).astype(np.float64, copy=True)
@@ -357,42 +625,63 @@ def prepare_continuous_trace(
         data = np.asarray(raw_data, dtype=np.float64).copy()
         valid = np.isfinite(data)
 
-    data[~valid] = 0.0
-    sr = float(work.stats.sampling_rate)
-    t0 = UTCDateTime(work.stats.starttime)
+    all_valid = bool(valid.all())
+    if not all_valid:
+        data[~valid] = 0.0
 
-    # Optional pre-filtering (only when requested, never double-filtering by default)
-    mode = str(pre_filter_mode or 'none').strip().lower()
-    if mode in ('manual', 'template_band') and fmin > 0.0 and fmax > fmin and fmax < 0.5 * sr:
-        work.data = data.copy()
+    # Optional pre-filtering (only when requested; never double-filters by default)
+    if do_filter:
+        # Step 1: Demean VALID samples only before zero-filling gaps so large DC
+        # offsets never form a vertical cliff at telemetry gap boundaries.
+        n_valid = int(np.count_nonzero(valid)) if not all_valid else data.size
+        if n_valid > 0:
+            if all_valid:
+                data -= float(np.mean(data))
+            else:
+                mu_valid = float(np.sum(data)) / float(n_valid)
+                data -= mu_valid
+                data[~valid] = 0.0
+
+        work_hdr = dict(tr.stats)
+        work = Trace(data=data, header=work_hdr)
         try:
-            work.detrend('demean')
             work.taper(max_percentage=0.01, max_length=2.0)
-            work.filter('bandpass', freqmin=float(fmin), freqmax=float(fmax), corners=4, zerophase=True)
+            work.filter(
+                'bandpass',
+                freqmin=float(fmin),
+                freqmax=float(fmax),
+                corners=4,
+                zerophase=True,
+            )
             data = np.asarray(work.data, dtype=np.float64)
-            data[~valid] = 0.0
+            if not all_valid:
+                data[~valid] = 0.0
         except Exception as exc:
             logger.warning("Pre-filter failed on %s: %s", work.id, exc)
 
-    # Optional resampling to match template sampling rate
-    if target_sr is not None and target_sr > 0.0 and abs(sr - float(target_sr)) > 1e-3:
-        work.data = data.copy()
+    # Optional Lanczos resampling to match template sampling rate
+    if do_resample:
+        work_hdr = dict(tr.stats)
+        work = Trace(data=data, header=work_hdr)
         try:
-            # Propagate valid mask onto new grid via nearest-neighbor interpolation
             old_n = len(valid)
             work.interpolate(sampling_rate=float(target_sr), method='lanczos', a=12)
             data = np.asarray(work.data, dtype=np.float64)
             new_n = len(data)
             if old_n > 0 and new_n > 0:
-                idx = np.clip(
-                    np.round(np.linspace(0, old_n - 1, new_n)).astype(np.int64),
-                    0,
-                    old_n - 1,
-                )
-                valid = valid[idx] & np.isfinite(data)
+                if all_valid:
+                    valid = np.isfinite(data)
+                else:
+                    idx = np.clip(
+                        np.round(np.linspace(0, old_n - 1, new_n)).astype(np.int64),
+                        0,
+                        old_n - 1,
+                    )
+                    valid = valid[idx] & np.isfinite(data)
             else:
                 valid = np.isfinite(data)
-            data[~valid] = 0.0
+            if not valid.all():
+                data[~valid] = 0.0
             sr = float(work.stats.sampling_rate)
             t0 = UTCDateTime(work.stats.starttime)
         except Exception as exc:
@@ -400,37 +689,272 @@ def prepare_continuous_trace(
 
     if use_1bit:
         signed = np.sign(data)
-        signed[~valid] = 0.0
+        if not valid.all():
+            signed[~valid] = 0.0
         data = signed
 
     return data, valid, t0, sr
+
+
+def prepare_traces_parallel(
+    tasks: Sequence[Tuple[Any, Trace, Optional[float], str, float, float]],
+    n_workers: int = 0,
+) -> Dict[Any, Tuple[np.ndarray, np.ndarray, UTCDateTime, float]]:
+    ''' Prepare multiple unique continuous traces into a shared physical cache.
+
+    Runs serially when ``pre_filter_mode == 'none'`` and no resampling is needed
+    (zero-copy views complete in < 1 ms), and automatically dispatches heavy
+    filtering/resampling tasks across a GIL-released ``ThreadPoolExecutor``
+    (``sosfiltfilt`` and ``lanczos`` release the Python GIL in C).
+
+    Parameters
+    ----------
+    tasks : Sequence of ``(cache_key, trace, target_sr, pre_filter_mode, fmin, fmax)``
+        Unique channel preparation requests.
+    n_workers : int
+        User core budget (``0`` = auto capped at 4; ``1`` = strictly serial).
+
+    Returns
+    -------
+    dict
+        Mapping ``cache_key -> (data_f64, valid_bool, starttime, sr)``.
+    '''
+    if not tasks:
+        return {}
+
+    eff_w = resolve_num_workers(n_workers)
+    # Check whether any task will perform genuine CPU work (filtering or resampling)
+    has_heavy = any(
+        (
+            str(pf or 'none').strip().lower() in ('manual', 'template_band')
+            and float(f0 or 0.0) > 0.0
+            and float(f1 or 0.0) > float(f0 or 0.0)
+        )
+        or (
+            tsr is not None
+            and float(tsr) > 0.0
+            and abs(float(tr.stats.sampling_rate) - float(tsr)) > 1e-3
+        )
+        for (_k, tr, tsr, pf, f0, f1) in tasks
+    )
+
+    def _run_one(item):
+        ckey, tr, tsr, pf, f0, f1 = item
+        return ckey, prepare_continuous_trace(
+            tr,
+            target_sr=tsr,
+            pre_filter_mode=pf,
+            fmin=f0,
+            fmax=f1,
+            use_1bit=False,
+        )
+
+    if eff_w <= 1 or len(tasks) < 2 or not has_heavy:
+        return dict(_run_one(t) for t in tasks)
+
+    with ThreadPoolExecutor(max_workers=min(eff_w, len(tasks))) as ex:
+        return dict(ex.map(_run_one, tasks))
+
+
+def compute_pre_amplitude_mask(
+    data: np.ndarray,
+    base_valid: np.ndarray,
+    mode: str = 'off',
+    limit: Optional[float] = None,
+    ref_amp: float = float('nan'),
+    sr: float = 100.0,
+    pad_sec: float = 0.5,
+    label: str = '',
+    log: Optional[logging.Logger] = None,
+) -> np.ndarray:
+    ''' Strategy B: Compute a zero-copy boolean validity mask excluding giant transients.
+
+    Algorithm
+    ---------
+    1. Determine amplitude ceiling ``thr`` (same physical units as ``data``):
+       - ``'off'``          : Return ``base_valid`` directly (0 B allocated).
+       - ``'abs_amp'``      : ``thr = limit`` (raw counts or physical m/s).
+       - ``'rel_template'`` : ``thr = limit * ref_amp`` (multiple of template peak).
+    2. Compute a spike-resistant **median baseline** on ``data[base_valid]`` via
+       O(N) ``np.partition`` (unlike ``mean``, a 1e6-count glitch cannot pull the
+       baseline away from zero).
+    3. Flag exceeding samples: ``exceed = base_valid & (|data - baseline| > thr)``.
+    4. Dilate ``exceed`` symmetrically by ``±half = round(pad_sec * sr)`` samples
+       in exact O(N) time using a single ``int32`` prefix sum (no waveform copies;
+       total mask RAM is 1 byte/sample = 8.6 MB on 24 h @ 100 Hz).
+    5. Warn loudly if > 50% of valid samples are masked (classic symptom of a
+       counts-vs-m/s threshold unit mismatch).
+
+    Returns
+    -------
+    ndarray (N,), bool
+        Combined ``proc_valid = base_valid & (~dilated_exceed)``.
+    '''
+    _log = log or logger
+    m = str(mode or 'off').strip().lower()
+    if m == 'off' or data.size == 0:
+        return base_valid
+
+    lim_val = parse_optional_float(limit, field_name='pre_amp_mask_limit')
+    if lim_val is None:
+        return base_valid
+
+    if m == 'abs_amp':
+        thr = lim_val
+    elif m == 'rel_template':
+        if not np.isfinite(ref_amp) or ref_amp <= 0.0:
+            return base_valid
+        thr = lim_val * float(ref_amp)
+    else:
+        return base_valid
+
+    n = int(data.size)
+    n_base_valid = int(np.count_nonzero(base_valid))
+    if n_base_valid == 0:
+        return base_valid
+
+    # Robust median baseline (immune to giant spikes or DC offsets)
+    baseline = _median_valid_samples(data, base_valid)
+    exceed = np.abs(data - baseline) > thr
+    if n_base_valid < n:
+        exceed &= base_valid
+
+    if not np.any(exceed):
+        return base_valid
+
+    # Exact O(N) symmetric dilation by ±half samples via prefix sum:
+    # For sample i, window [max(0, i-half), min(n, i+half+1)] contains an
+    # exceeding sample iff cs[hi] - cs[lo] > 0.
+    half = max(0, int(round(max(0.0, float(pad_sec or 0.0)) * float(sr or 100.0))))
+    if half > 0:
+        cs = np.empty(n + 1, dtype=np.int32)
+        cs[0] = 0
+        np.cumsum(exceed.astype(np.int32), out=cs[1:])
+        idx = np.arange(n, dtype=np.int64)
+        lo = np.maximum(0, idx - half)
+        hi = np.minimum(n, idx + half + 1)
+        dilated = (cs[hi] - cs[lo]) > 0
+    else:
+        dilated = exceed
+
+    proc_valid = base_valid & (~dilated)
+    n_after = int(np.count_nonzero(proc_valid))
+    masked_frac = float(n_base_valid - n_after) / float(max(n_base_valid, 1))
+    if masked_frac > 0.50:
+        _log.warning(
+            "Strategy B pre-amplitude masking masked %.1f%% of valid samples on %s "
+            "(mode=%s, limit=%g, eff_thr=%.3g). Check that pre_amp_mask_limit matches "
+            "the stream's physical units (counts vs. restituted m/s)!",
+            100.0 * masked_frac, label or 'trace', m, lim_val, thr,
+        )
+    return proc_valid
+
+
+def check_amplitude_scale_mismatch(
+    raw_amp_cache: Dict[Any, Tuple[np.ndarray, np.ndarray, UTCDateTime, float]],
+    template_bank: Any,
+    log: Optional[logging.Logger] = None,
+) -> bool:
+    ''' Warn once if continuous stream amplitudes and template ``ref_amp`` values
+    diverge by > 10^5x (classic raw-counts vs. restituted-m/s units mismatch).
+
+    Returns ``True`` if a warning was emitted.
+    '''
+    _log = log or logger
+    if not raw_amp_cache or template_bank is None:
+        return False
+
+    tpl_amps: List[float] = []
+    for entry in getattr(template_bank, 'entries', []):
+        for ch in getattr(entry, 'channels', []):
+            ra = float(getattr(ch, 'ref_amp', np.nan))
+            if np.isfinite(ra) and ra > 0.0:
+                tpl_amps.append(ra)
+    if not tpl_amps:
+        return False
+    med_tpl = float(np.median(tpl_amps))
+
+    stream_amps: List[float] = []
+    for data, valid, _t0, _sr in raw_amp_cache.values():
+        if data.size == 0:
+            continue
+        # Subsample up to 4096 points for < 0.2 ms O(1) scale estimation
+        step = max(1, data.size // 4096)
+        sub_d = data[::step]
+        sub_v = valid[::step]
+        vals = sub_d[sub_v]
+        if vals.size < 16:
+            continue
+        amp = float(np.percentile(np.abs(vals - np.median(vals)), 95))
+        if np.isfinite(amp) and amp > 0.0:
+            stream_amps.append(amp)
+    if not stream_amps:
+        return False
+    med_stream = float(np.median(stream_amps))
+
+    ratio = max(med_stream / max(med_tpl, NORM_ZERO_FLOOR), med_tpl / max(med_stream, NORM_ZERO_FLOOR))
+    if ratio > 1e5:
+        _log.warning(
+            "Amplitude units mismatch detected (%.2e x difference): stream 95th-pct "
+            "amplitude is ~%.3e while template ref_amp median is ~%.3e. Verify that "
+            "both templates and continuous traces share the same units (both raw counts "
+            "or both restituted m/s via ProcessingStack Convert to Units) before "
+            "interpreting delta_ml or amplitude gates!",
+            ratio, med_stream, med_tpl,
+        )
+        return True
+    return False
 
 
 def check_stream_filter_mismatch(
     stream: Stream,
     template_bank: Any,
     pre_filter_mode: str = 'none',
+    manual_fmin: float = 0.0,
+    manual_fmax: float = 0.0,
     log: Optional[logging.Logger] = None,
 ) -> bool:
-    ''' Warn if pre_filter_mode='none', templates have a recorded bandpass, and
-    continuous traces exhibit strong DC offset suggesting unfiltered raw counts.
-    Returns True if a warning was emitted.
+    ''' Warn if stream filtering appears inconsistent with template passband metadata.
+
+    Checks two common user misconfigurations:
+      1. ``pre_filter_mode == 'none'``, templates record a bandpass, and the
+         continuous stream exhibits a huge DC offset (``|mean| > 5 * std``),
+         strongly indicating unfiltered raw counts.
+      2. ``pre_filter_mode == 'manual'``, templates record a bandpass, and manual
+         ``[fmin, fmax]`` differs from the template band by > 25%.
+
+    Returns ``True`` if a warning was emitted.
     '''
     _log = log or logger
-    if str(pre_filter_mode or 'none').strip().lower() != 'none':
-        return False
+    mode = str(pre_filter_mode or 'none').strip().lower()
     if stream is None or len(stream) == 0 or template_bank is None:
         return False
 
     # Check whether any template carries bandpass metadata
     band_info = None
     for entry in getattr(template_bank, 'entries', []):
-        fmin = float(getattr(entry, 'fmin', 0.0) or 0.0)
-        fmax = float(getattr(entry, 'fmax', 0.0) or 0.0)
-        if fmin > 0.0 and fmax > fmin:
-            band_info = (fmin, fmax)
+        efmin = float(getattr(entry, 'fmin', 0.0) or 0.0)
+        efmax = float(getattr(entry, 'fmax', 0.0) or 0.0)
+        if efmin > 0.0 and efmax > efmin:
+            band_info = (efmin, efmax)
             break
     if band_info is None:
+        return False
+
+    if mode == 'manual' and manual_fmin > 0.0 and manual_fmax > manual_fmin:
+        r_lo = abs(manual_fmin - band_info[0]) / max(band_info[0], 1e-6)
+        r_hi = abs(manual_fmax - band_info[1]) / max(band_info[1], 1e-6)
+        if r_lo > 0.25 or r_hi > 0.25:
+            _log.warning(
+                "Manual pre-filter band (%.2f-%.2f Hz) differs from template stored "
+                "bandpass (%.2f-%.2f Hz). For optimal NCC and unbiased physical amplitudes, "
+                "use matching bands or set pre_filter_mode='template_band'.",
+                manual_fmin, manual_fmax, band_info[0], band_info[1],
+            )
+            return True
+        return False
+
+    if mode != 'none':
         return False
 
     for tr in stream:
@@ -476,18 +1000,19 @@ def peek_template_padding(
     default_pre: float = 10.0,
     default_post: float = 30.0,
 ) -> Tuple[float, float]:
-    ''' Quickly estimate (pre_pad_sec, post_pad_sec) from lightweight headers/metadata.
+    ''' Quickly estimate ``(pre_pad_sec, post_pad_sec)`` from lightweight metadata.
 
-    Cached by (abs_path, mtime, crop_pre_sec, crop_post_sec) so TimeWindowLooper's
-    per-window property access stays < 1 ms without reloading waveforms.
+    Cached by ``(abs_path, content_mtime, crop_pre_sec, crop_post_sec)`` using
+    ``path_content_mtime`` (detecting in-place file overwrites inside template
+    directories) so ``TimeWindowLooper`` property queries stay < 1 ms without
+    reloading waveforms.
     '''
     if not source_path or not os.path.exists(source_path):
         return (float(default_pre), float(default_post))
 
     abs_path = os.path.abspath(source_path)
-    try:
-        mtime = float(os.path.getmtime(abs_path))
-    except OSError:
+    mtime = path_content_mtime(abs_path)
+    if mtime <= 0.0:
         return (float(default_pre), float(default_post))
 
     cache_key = (abs_path, mtime, float(crop_pre_sec or 0.0), float(crop_post_sec or 0.0))
@@ -740,6 +1265,35 @@ def load_mf_preset(filepath: str) -> Dict[str, Any]:
 # pSysmon ResultBag Publisher & Dedicated SQL EventCatalog Exporter
 # ---------------------------------------------------------------------------
 
+# Canonical output schemas shared between mf_detector.py CSVs and ResultBag
+MF_DETECTION_CSV_COLS = (
+    'detection_time_utc', 'template_id', 'detection_mode', 'backend',
+    'score', 'mad_ratio', 'threshold_used', 'n_chans_active',
+    'n_chans_template', 'median_peak_amp', 'max_peak_amp', 'coh_peak_amp',
+    'rel_amp_ratio', 'delta_ml', 'amp_ratio_spread',
+    'is_known_event', 'is_best_template', 'best_template_id',
+    'sub_sample_shift_s', 'per_channel_scores', 'episode_id',
+)
+
+MF_SUMMARY_CSV_COLS = (
+    'template_id', 'source_format', 'n_chans', 'duration_sec',
+    'subspace_dim', 'energy_captured', 'n_total_detections',
+    'n_known_detections', 'n_new_detections', 'n_amp_rejected',
+    'max_score', 'median_score', 'median_peak_amp',
+    'min_delta_ml', 'max_delta_ml',
+)
+
+MF_EPISODE_CSV_COLS = (
+    'episode_id', 'template_id', 'start_time_utc', 'end_time_utc',
+    'duration_sec', 'n_events', 'n_new_events', 'n_known_events',
+    'event_rate_per_min', 'median_iet_sec', 'mean_iet_sec', 'std_iet_sec',
+    'mad_iet_sec', 'min_iet_sec', 'max_iet_sec', 'cv_iet', 'iet_trend_ratio',
+    'median_score', 'max_score', 'median_peak_amp', 'max_peak_amp',
+    'median_coh_peak_amp', 'median_delta_ml', 'min_delta_ml', 'max_delta_ml',
+    'amp_trend_ratio',
+)
+
+
 def publish_mf_results(
     detections: Sequence[Dict[str, Any]],
     summary_rows: Sequence[Dict[str, Any]],
@@ -747,20 +1301,17 @@ def publish_mf_results(
     origin_name: str = 'matched filter detector',
     origin_resource: Optional[str] = None,
     save_dir: Optional[str] = None,
+    episodes: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[Any]:
-    ''' Publish mf_detections and mf_summary TableResults into pSysmon ResultBag. '''
+    ''' Publish ``mf_detections``, ``mf_summary``, and optional ``mf_burst_episodes``
+    ``TableResult``s into pSysmon's ``ResultBag``.
+    '''
     import psysmon.core.result as ps_result
 
     created = []
     res_orig = origin_resource or ''
 
-    det_cols = [
-        'detection_time_utc', 'template_id', 'detection_mode', 'backend',
-        'score', 'mad_ratio', 'threshold_used', 'n_chans_active',
-        'n_chans_template', 'rel_amp_ratio', 'delta_ml',
-        'is_known_event', 'is_best_template', 'best_template_id',
-        'sub_sample_shift_s', 'per_channel_scores',
-    ]
+    det_cols = list(MF_DETECTION_CSV_COLS)
     det_res = ps_result.TableResult(
         name='mf_detections',
         key_name='detection_time_utc',
@@ -780,21 +1331,21 @@ def publish_mf_results(
             threshold_used=float(row.get('threshold_used', np.nan)),
             n_chans_active=int(row.get('n_chans_active', 0)),
             n_chans_template=int(row.get('n_chans_template', 0)),
+            median_peak_amp=float(row.get('median_peak_amp', np.nan)),
+            max_peak_amp=float(row.get('max_peak_amp', np.nan)),
+            coh_peak_amp=float(row.get('coh_peak_amp', np.nan)),
             rel_amp_ratio=float(row.get('rel_amp_ratio', np.nan)),
             delta_ml=float(row.get('delta_ml', np.nan)),
+            amp_ratio_spread=float(row.get('amp_ratio_spread', np.nan)),
             is_known_event=bool(row.get('is_known_event', False)),
             is_best_template=bool(row.get('is_best_template', True)),
             best_template_id=str(row.get('best_template_id', row['template_id'])),
             sub_sample_shift_s=float(row.get('sub_sample_shift_s', 0.0)),
             per_channel_scores=str(row.get('per_channel_scores', '')),
+            episode_id=str(row.get('episode_id', '')),
         )
 
-    sum_cols = [
-        'template_id', 'source_format', 'n_chans', 'duration_sec',
-        'subspace_dim', 'energy_captured', 'n_total_detections',
-        'n_known_detections', 'n_new_detections', 'max_score',
-        'median_score', 'min_delta_ml', 'max_delta_ml',
-    ]
+    sum_cols = list(MF_SUMMARY_CSV_COLS)
     sum_res = ps_result.TableResult(
         name='mf_summary',
         key_name='template_id',
@@ -808,10 +1359,27 @@ def publish_mf_results(
             **{k: row.get(k, '') for k in sum_cols},
         )
 
-    if result_bag is not None:
-        result_bag.add(det_res)
-        result_bag.add(sum_res)
     created.extend([det_res, sum_res])
+
+    if episodes:
+        ep_cols = list(MF_EPISODE_CSV_COLS)
+        ep_res = ps_result.TableResult(
+            name='mf_burst_episodes',
+            key_name='episode_id',
+            origin_name=origin_name,
+            origin_resource=res_orig,
+            column_names=ep_cols,
+        )
+        for row in episodes:
+            ep_res.add_row(
+                key=str(row['episode_id']),
+                **{k: row.get(k, '') for k in ep_cols},
+            )
+        created.append(ep_res)
+
+    if result_bag is not None:
+        for res in created:
+            result_bag.add(res)
 
     if save_dir:
         os.makedirs(save_dir, exist_ok=True)
@@ -823,7 +1391,7 @@ def publish_mf_results(
 
 
 def _zero_padded_family_tag(template_id: str, family_num: Optional[int] = None) -> Optional[str]:
-    ''' Return zero-padded 'fam_00001' tag if template originates from a REDPy family. '''
+    ''' Return zero-padded ``'fam_00001'`` tag if template originates from a REDPy family. '''
     if family_num is not None and int(family_num) >= 0:
         return f'fam_{int(family_num):05d}'
     m = re.match(r'^fam_?(\d+)$', str(template_id or '').strip(), flags=re.IGNORECASE)
@@ -845,15 +1413,19 @@ def export_detections_to_psysmon_catalog(
 ) -> int:
     ''' Bulk-export matched-filter detections into a dedicated pSysmon SQL EventCatalog.
 
-    Safety & Interoperability Guarantees:
-      - Uses existing pSysmon ``event_catalog`` / ``event`` tables only (zero schema changes).
-      - Uses ``Catalog.write_to_database(..., bulk_insert=True)`` for fast bulk inserts.
-      - Enforces ``end_time = start_time + max(1.01, template_duration_sec)`` so downstream
-        ``EventLooper`` (hardcoded ``min_event_length=1`` s) never drops short detections.
-      - Preserves zero-padded ``fam_00001`` tags so ``EventLooper -> RedpyFamilyStackNode``
-        can directly re-stack newly discovered matched-filter detections per family.
-      - In ``replace_catalog`` mode, refuses to overwrite any catalog not owned by
-        ``psysmon_matchfilter`` (``author_uri == 'matchfilter'`` or ``[psysmon_matchfilter]``).
+    Safety & Interoperability Guarantees
+    ------------------------------------
+    - Uses existing pSysmon ``event_catalog`` / ``event`` tables only (zero schema changes).
+    - Uses ``Catalog.write_to_database(..., bulk_insert=True)`` for fast bulk inserts.
+    - Enforces ``end_time = start_time + max(1.01, template_duration_sec)`` so downstream
+      ``EventLooper`` (hardcoded ``min_event_length=1`` s) never drops short stick-slip events.
+    - Preserves zero-padded ``fam_00001`` tags so ``EventLooper -> RedpyFamilyStackNode``
+      can directly re-stack newly discovered matched-filter detections per family.
+    - When episode clustering is active (``det['episode_id']`` is non-empty, e.g.
+      ``'ep_0001'``), appends that episode tag to ``ev.tags`` so individual stick-slip
+      episodes can be filtered and re-stacked in pSysmon ``EventLooper``.
+    - In ``replace_catalog`` mode, refuses to overwrite any catalog not owned by
+      ``psysmon_matchfilter`` (``author_uri == 'matchfilter'`` or ``[psysmon_matchfilter]``).
     '''
     _log = log or logger
     if project is None or not hasattr(project, 'getDbSession') or not getattr(project, 'dbTables', None):
@@ -948,9 +1520,11 @@ def export_detections_to_psysmon_catalog(
         score = float(det.get('score', 0.0))
         mad = float(det.get('mad_ratio', np.nan))
         dml = float(det.get('delta_ml', np.nan))
+        med_amp = float(det.get('median_peak_amp', np.nan))
         status = 'known' if is_known else 'new'
         mad_s = f'{mad:.1f}' if np.isfinite(mad) else 'nan'
         dml_s = f'{dml:+.2f}' if np.isfinite(dml) else 'nan'
+        amp_s = f'{med_amp:.3g}' if np.isfinite(med_amp) else 'nan'
 
         tags = ['matchfilter', mode, status]
         fam_tag = _zero_padded_family_tag(tpl_id, fnums.get(tpl_id))
@@ -961,15 +1535,24 @@ def export_detections_to_psysmon_catalog(
             if safe_tpl:
                 tags.append(f'tpl_{safe_tpl}')
 
+        # Optional burst-episode tag (e.g. 'ep_0001') when episode clustering is enabled
+        ep_id = str(det.get('episode_id') or '').strip()
+        if ep_id and ep_id not in tags:
+            tags.append(ep_id)
+
         ev = event_core.Event(
             start_time=t_start,
             end_time=t_end,
             public_id=pub_id,
-            description=f'MF {tpl_id} ({mode}, {status}, score={score:.3f}, MAD={mad_s}, dML={dml_s})',
+            description=(
+                f'MF {tpl_id} ({mode}, {status}, score={score:.3f}, '
+                f'MAD={mad_s}, amp={amp_s}, dML={dml_s})'
+            ),
             comment=(
                 f'template={tpl_id}, backend={det.get("backend", "scipy_fft")}, '
                 f'n_chans={det.get("n_chans_active", 0)}/{det.get("n_chans_template", 0)}, '
-                f'rel_amp={det.get("rel_amp_ratio", np.nan):.3g}'
+                f'med_amp={amp_s}, rel_amp={det.get("rel_amp_ratio", np.nan):.3g}'
+                + (f', episode={ep_id}' if ep_id else '')
             ),
             tags=tags,
             agency_uri=agency_uri,

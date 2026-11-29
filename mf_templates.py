@@ -3,17 +3,44 @@
 # This file is part of psysmon_matchfilter.
 #
 '''
-Universal template bank ingestion for psysmon_matchfilter.
+Universal template bank ingestion for ``psysmon_matchfilter``.
 
-Supports 5 input formats with ZERO ``redpy`` or ``eqcorrscan`` imports (keeping
-TraceDisplay's wxPython WXAgg backend 100% safe):
-  1. MatchedFilterTemplateBuilderNode directories (mf_templates_index.csv + .mseed + .npz)
-  2. psysmon_redpy family stacks (famNNNNN_stack.mseed + .npz + auto-harvested
-     sibling famNNNNN_aligned_events_meta.csv & aligned streams)
-  3. psysmon_redpy aligned streams alone (famNNNNN_aligned.pkl/.mseed or split
-     per-station famNNNNN_<SCNL>_aligned.*)
-  4. Direct read-only PyTables REDPy HDF5 databases (*.h5)
-  5. Generic custom ObsPy-readable files/folders (.mseed, .sac, .pkl)
+Supported Input Formats (Zero ``redpy`` or ``eqcorrscan`` Imports)
+------------------------------------------------------------------
+Keeping this loader free of ``redpy`` (which forces ``matplotlib.use('agg')``)
+and ``eqcorrscan`` guarantees that pSysmon's wxPython ``WXAgg`` backend stays
+intact even when loading REDPy ``*.h5`` databases directly inside ``TraceDisplay``:
+
+  1. ``MatchedFilterTemplateBuilderNode`` directories (``mf_templates_index.csv``
+     + lossless FLOAT64 ``.mseed`` + ``.npz`` metadata).
+  2. ``psysmon_redpy`` family stacks (``famNNNNN_stack.mseed`` + ``.npz`` +
+     auto-harvested sibling ``famNNNNN_aligned_events_meta.csv`` & aligned streams).
+  3. ``psysmon_redpy`` aligned streams alone (``famNNNNN_aligned.pkl`` / ``.mseed``
+     or split per-station ``famNNNNN_<SCNL>_aligned.*``).
+  4. Direct read-only PyTables REDPy HDF5 databases (``*.h5``).
+  5. Generic custom ObsPy-readable waveform files/folders (``.mseed``, ``.sac``, ``.pkl``).
+
+Physical Amplitude (``ref_amp``) & 1-Bit Integrity Guarantees
+-------------------------------------------------------------
+- Every ``TemplateChannel`` stores BOTH:
+  - ``unit_norm_data``      : Zero-mean unit-norm template used for correlation
+                              (1-bit square wave when ``use_1bit=True``).
+  - ``phys_unit_norm_data`` : Zero-mean unit-norm of the **physical** waveform
+                              (NEVER 1-bit distorted; aliases ``unit_norm_data``
+                              when ``use_1bit=False``) so coherent least-squares
+                              amplitude/``delta_ml`` estimation remains unbiased
+                              even under ``use_1bit=True``.
+- ``TemplateBankEntry.aligned_events`` ALWAYS stays physical (1-bit sign is
+  applied only inside ``build_subspace_basis`` when constructing the correlation
+  basis, preserving a physical SVD basis for amplitude estimation).
+- Cropping via ``crop_pre_sec`` / ``crop_post_sec`` proportionally rescales
+  ``ref_amp`` by ``peak(cropped) / peak(original)`` so ``delta_ml`` and Strategy B
+  ``rel_template`` thresholds stay physically accurate when cropping long codas.
+- ``psysmon_redpy`` stack & aligned ``.pkl`` loaders account for ``normalize_mode``:
+  when ``normalize_mode == 'none'`` (where ``scale_factor == 1.0`` is a sentinel)
+  or ``aligned_stream_apply_norm == False``, physical peaks are measured directly
+  from the waveforms; when ``normalize_mode == 'rms'``, RMS scale factors are
+  converted to physical peaks via ``rms_scale * (peak / rms)``.
 '''
 
 from __future__ import annotations
@@ -29,6 +56,7 @@ import numpy as np
 from obspy import Stream, Trace, UTCDateTime, read as obspy_read
 
 from .mf_utils import (
+    NORM_ZERO_FLOOR,
     format_scnl,
     match_station_channel,
     normalize_location,
@@ -42,23 +70,49 @@ from .mf_utils import (
 logger = logging.getLogger('psysmon.packages.psysmon_matchfilter')
 
 
+def _vectorized_unit_norm_stack(mat: np.ndarray) -> Optional[np.ndarray]:
+    ''' Compute an equal-weight unit-norm average stack across rows of ``(M, L)``.
+
+    Replaces per-event Python loops with vectorized NumPy demeaning and L2
+    normalization, rejecting near-zero rows below ``NORM_ZERO_FLOOR`` (1e-18).
+    '''
+    arr = np.asarray(mat, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] < 4:
+        return None
+    clean = np.where(np.isfinite(arr), arr, 0.0)
+    zm = clean - np.mean(clean, axis=1, keepdims=True)
+    norms = np.linalg.norm(zm, axis=1)
+    good = norms > NORM_ZERO_FLOOR
+    if not np.any(good):
+        return None
+    unit_rows = zm[good] / norms[good, np.newaxis]
+    return np.mean(unit_rows, axis=0)
+
+
 # ---------------------------------------------------------------------------
 # Dataclasses
 # ---------------------------------------------------------------------------
 
 @dataclass
 class TemplateChannel:
-    ''' Single-channel waveform template with moveout & reference amplitude metadata. '''
+    ''' Single-channel waveform template with moveout & physical amplitude metadata.
+
+    Timing Convention
+    -----------------
+    For an event onset ``t_onset``, this channel's template window spans:
+        ``[t_onset + moveout_sec - pre_sec,  t_onset + moveout_sec - pre_sec + duration_sec]``
+    '''
     network: str
     station: str
     location: str
     channel: str
     sampling_rate: float
-    data: np.ndarray               # float64 physical/stack waveform
-    moveout_sec: float = 0.0       # arrival offset relative to event onset t_onset
-    pre_sec: float = 0.0           # seconds before channel reference (t_onset + moveout_sec)
-    ref_amp: float = float('nan')  # physical peak amplitude for relative dML estimation
-    unit_norm_data: Optional[np.ndarray] = None
+    data: np.ndarray                             # float64 physical/stack waveform
+    moveout_sec: float = 0.0                     # arrival offset relative to t_onset [s]
+    pre_sec: float = 0.0                         # seconds before channel reference [s]
+    ref_amp: float = float('nan')                # physical peak amplitude (counts or m/s)
+    unit_norm_data: Optional[np.ndarray] = None       # correlation vector (may be 1-bit)
+    phys_unit_norm_data: Optional[np.ndarray] = None  # physical unit vector (never 1-bit)
 
     def __post_init__(self) -> None:
         self.network = str(self.network or '').strip()
@@ -74,8 +128,16 @@ class TemplateChannel:
                 centered = self.data - np.nanmean(self.data)
                 peak = float(np.nanmax(np.abs(centered)))
                 self.ref_amp = peak if (np.isfinite(peak) and peak > 0.0) else float('nan')
+        if self.phys_unit_norm_data is None:
+            if self.unit_norm_data is not None:
+                # Caller provided only unit_norm_data (non-1bit direct construction)
+                phys_u, _ = zero_mean_unit_norm(self.data)
+                self.phys_unit_norm_data = phys_u if phys_u.size == self.unit_norm_data.size else self.unit_norm_data
+            else:
+                self.phys_unit_norm_data, _ = zero_mean_unit_norm(self.data)
         if self.unit_norm_data is None:
-            self.unit_norm_data, _ = zero_mean_unit_norm(self.data)
+            # Share exact array reference when use_1bit=False (zero duplicate RAM)
+            self.unit_norm_data = self.phys_unit_norm_data
 
     @property
     def scnl(self) -> Tuple[str, str, str, str]:
@@ -100,7 +162,7 @@ class TemplateChannel:
 
 @dataclass
 class TemplateBankEntry:
-    ''' Multi-channel template (plus optional aligned event matrix for SVD subspace). '''
+    ''' Multi-channel template (plus optional physical aligned event matrix for SVD). '''
     template_id: str
     channels: List[TemplateChannel]
     pre_sec: float
@@ -185,7 +247,13 @@ def load_template_bank(
     use_1bit: bool = False,
     log: Optional[logging.Logger] = None,
 ) -> TemplateBank:
-    ''' Load a TemplateBank from any supported file or directory path. '''
+    ''' Load a ``TemplateBank`` from any supported file or directory path.
+
+    Applies family/template filtering, station/channel glob filtering, optional
+    pre/post cropping (with proportional ``ref_amp`` rescaling), and optional
+    1-bit correlation normalization (while preserving physical ``phys_unit_norm_data``
+    and physical ``aligned_events``).
+    '''
     _log = log or logger
     if not source_path or not str(source_path).strip():
         raise ValueError("Template source path is empty.")
@@ -225,7 +293,7 @@ def load_template_bank(
         if not kept_ch:
             continue
 
-        # Crop aligned_events consistently if present
+        # Crop aligned_events consistently while keeping them strictly physical
         cropped_aligned = None
         if entry.aligned_events:
             cropped_aligned = {}
@@ -242,7 +310,6 @@ def load_template_bank(
                     sr=orig_ch.sampling_rate,
                     crop_pre_sec=float(crop_pre_sec or 0.0),
                     crop_post_sec=float(crop_post_sec or 0.0),
-                    use_1bit=bool(use_1bit),
                 )
                 if sub_mat is not None and sub_mat.shape[1] >= 4:
                     cropped_aligned[scnl_k] = sub_mat
@@ -271,7 +338,7 @@ def _compute_crop_slice(
     crop_pre_sec: float,
     crop_post_sec: float,
 ) -> Tuple[int, int, float]:
-    ''' Return (start_idx, end_idx, new_pre_sec) for optional template cropping. '''
+    ''' Return ``(start_idx, end_idx, new_pre_sec)`` for optional template cropping. '''
     if crop_pre_sec <= 0.0 and crop_post_sec <= 0.0:
         return 0, npts, orig_pre_sec
     idx_ref = int(round(orig_pre_sec * sr))
@@ -296,16 +363,46 @@ def _crop_and_prepare_channel(
     crop_post_sec: float,
     use_1bit: bool,
 ) -> Optional[TemplateChannel]:
+    ''' Crop a ``TemplateChannel``, proportionally rescale ``ref_amp``, and build
+    both ``phys_unit_norm_data`` and (optional 1-bit) ``unit_norm_data``.
+    '''
     start_idx, end_idx, new_pre = _compute_crop_slice(
         ch.npts, ch.pre_sec, ch.sampling_rate, crop_pre_sec, crop_post_sec
     )
     seg = np.asarray(ch.data[start_idx:end_idx], dtype=np.float64).copy()
     if seg.size < 4:
         return None
-    norm_input = np.sign(seg) if use_1bit else seg
-    unit_norm, norm_val = zero_mean_unit_norm(norm_input)
-    if norm_val < 1e-12:
+
+    # Physical zero-mean unit-norm (ALWAYS built from physical waveform, never 1-bit)
+    phys_unit, phys_norm = zero_mean_unit_norm(seg)
+    if phys_norm < NORM_ZERO_FLOOR:
         return None
+
+    if use_1bit:
+        unit_norm, norm_val = zero_mean_unit_norm(np.sign(seg))
+        if norm_val < NORM_ZERO_FLOOR:
+            return None
+    else:
+        unit_norm = phys_unit
+
+    # Proportionally rescale physical ref_amp when cropping removes the original peak.
+    # Measure both peaks on the same globally demeaned waveform ``orig_c`` so
+    # cropping that retains the original peak keeps ``seg_peak / orig_peak == 1.0``
+    # exactly without sub-window mean drift.
+    new_ref_amp = ch.ref_amp
+    if (start_idx > 0 or end_idx < ch.npts) and np.isfinite(ch.ref_amp) and ch.ref_amp > 0.0:
+        orig_c = ch.data - np.nanmean(ch.data)
+        seg_c = orig_c[start_idx:end_idx]
+        orig_peak = float(np.nanmax(np.abs(orig_c))) if orig_c.size else 0.0
+        seg_peak = float(np.nanmax(np.abs(seg_c))) if seg_c.size else 0.0
+        if (
+            np.isfinite(orig_peak)
+            and np.isfinite(seg_peak)
+            and orig_peak > NORM_ZERO_FLOOR
+            and seg_peak > NORM_ZERO_FLOOR
+        ):
+            new_ref_amp = float(ch.ref_amp) * (seg_peak / orig_peak)
+
     return TemplateChannel(
         network=ch.network,
         station=ch.station,
@@ -315,8 +412,9 @@ def _crop_and_prepare_channel(
         data=seg,
         moveout_sec=ch.moveout_sec,
         pre_sec=new_pre,
-        ref_amp=ch.ref_amp,
+        ref_amp=new_ref_amp,
         unit_norm_data=unit_norm,
+        phys_unit_norm_data=phys_unit,
     )
 
 
@@ -326,17 +424,21 @@ def _crop_aligned_matrix(
     sr: float,
     crop_pre_sec: float,
     crop_post_sec: float,
-    use_1bit: bool,
+    use_1bit: bool = False,
 ) -> Optional[np.ndarray]:
+    ''' Crop an ``(M, L)`` aligned-event matrix while preserving physical amplitudes.
+
+    Note: ``use_1bit`` is kept in the signature for compatibility only; aligned
+    events are intentionally kept physical so ``mf_subspace.build_subspace_basis``
+    can build both a 1-bit correlation basis and a physical amplitude basis.
+    '''
+    _ = use_1bit
     if mat is None or mat.ndim != 2 or mat.shape[0] == 0 or mat.shape[1] < 4:
         return None
     start_idx, end_idx, _ = _compute_crop_slice(
         mat.shape[1], orig_pre_sec, sr, crop_pre_sec, crop_post_sec
     )
-    sub = np.asarray(mat[:, start_idx:end_idx], dtype=np.float64).copy()
-    if use_1bit:
-        sub = np.sign(sub)
-    return sub
+    return np.asarray(mat[:, start_idx:end_idx], dtype=np.float64).copy()
 
 
 # ---------------------------------------------------------------------------
@@ -644,13 +746,73 @@ def _discover_redpy_aligned_families(dir_path: str, files: Sequence[str]) -> Dic
     return fams
 
 
+def _resolve_redpy_channel_ref_amp(
+    stack_data: np.ndarray,
+    csv_scale: float,
+    aligned_peak: float,
+    normalize_mode: str = '',
+    normalize_stack_output: bool = False,
+) -> float:
+    ''' Resolve physical peak ``ref_amp`` for a ``psysmon_redpy`` stacked channel.
+
+    Handles all four ``RedpyFamilyStackNode`` / ``RedpyOutputNode`` normalization
+    modes accurately:
+      - ``'none'`` : ``scale_factor`` in ``_meta.csv`` is the sentinel ``1.0``
+        (NOT a physical amplitude). When ``normalize_stack_output=False`` the
+        stack trace itself carries true physical amplitude; otherwise use the
+        median peak measured directly from un-normalized aligned events.
+      - ``'rms'``  : ``scale_factor`` is RMS (typically 3x–6x smaller than peak).
+        Prefer un-normalized aligned event peak when available, otherwise scale
+        ``csv_scale * (peak(stack) / rms(stack))`` to convert RMS -> peak.
+      - ``'window_amp'`` / ``'peak'`` / unspecified : ``scale_factor`` is already
+        a physical peak amplitude.
+    '''
+    nmode = str(normalize_mode or '').strip().lower()
+    arr = np.asarray(stack_data, dtype=np.float64)
+    centered = arr - np.nanmean(arr) if arr.size else arr
+    st_peak = float(np.nanmax(np.abs(centered))) if centered.size else float('nan')
+
+    if nmode == 'none':
+        if not normalize_stack_output and np.isfinite(st_peak) and st_peak > NORM_ZERO_FLOOR:
+            return st_peak
+        if np.isfinite(aligned_peak) and aligned_peak > NORM_ZERO_FLOOR:
+            return float(aligned_peak)
+        return st_peak if (np.isfinite(st_peak) and st_peak > NORM_ZERO_FLOOR) else float('nan')
+
+    if nmode == 'rms':
+        if np.isfinite(aligned_peak) and aligned_peak > NORM_ZERO_FLOOR:
+            return float(aligned_peak)
+        if np.isfinite(csv_scale) and csv_scale > 0.0 and centered.size >= 4:
+            st_rms = float(np.sqrt(np.nanmean(centered * centered)))
+            if np.isfinite(st_rms) and st_rms > NORM_ZERO_FLOOR and np.isfinite(st_peak) and st_peak > 0.0:
+                return float(csv_scale) * (st_peak / st_rms)
+            return float(csv_scale)
+        return st_peak if (np.isfinite(st_peak) and st_peak > NORM_ZERO_FLOOR) else float('nan')
+
+    # Default ('window_amp', 'peak', or legacy metadata without normalize_mode):
+    if np.isfinite(csv_scale) and csv_scale > 0.0:
+        return float(csv_scale)
+    if np.isfinite(aligned_peak) and aligned_peak > 0.0:
+        return float(aligned_peak)
+    return st_peak if (np.isfinite(st_peak) and st_peak > NORM_ZERO_FLOOR) else float('nan')
+
+
 def _load_aligned_events_for_family(
     dir_path: str,
     fam_prefix: str,
     aligned_files: Optional[List[str]] = None,
 ) -> Tuple[Dict[Tuple[str, str, str, str], np.ndarray], Dict[Tuple[str, str, str, str], float], List[float], Dict[Tuple[str, str, str, str], float]]:
-    ''' Load aligned event matrices (M, L) per SCNL, sampling rates, known UTC times,
-    and median physical peak amplitudes from psysmon_redpy aligned stream files.
+    ''' Load aligned event matrices ``(M, L)`` per SCNL, sampling rates, known UTC
+    times, and median physical peak amplitudes from ``psysmon_redpy`` aligned files.
+
+    Amplitude Integrity Rule
+    ------------------------
+    ``RedpyFamilyStackNode`` defaults to ``aligned_stream_apply_norm=False``, so
+    aligned ``.pkl`` traces already carry true physical amplitudes even when
+    ``tr.stats.redpy['scale_factor']`` records ``1.0`` (``normalize_mode='none'``)
+    or an RMS value (``normalize_mode='rms'``). We therefore measure physical peak
+    directly from ``arr`` whenever the trace is un-normalized, and convert RMS to
+    peak via ``sf * peak / rms`` when ``normalize_mode == 'rms'``.
     '''
     if aligned_files is None:
         all_files = sorted(os.listdir(dir_path))
@@ -684,6 +846,9 @@ def _load_aligned_events_for_family(
                 continue
             traces_by_scnl.setdefault(k, []).append(arr)
             sr_by_scnl[k] = float(tr.stats.sampling_rate)
+
+            centered = arr - np.nanmean(arr)
+            direct_peak = float(np.nanmax(np.abs(centered)))
             redpy_meta = getattr(tr.stats, 'redpy', None)
             if isinstance(redpy_meta, dict):
                 t_al = redpy_meta.get('aligned_time_utc') or redpy_meta.get('orig_time_utc')
@@ -692,13 +857,37 @@ def _load_aligned_events_for_family(
                         known_set.add(round(float(UTCDateTime(str(t_al)).timestamp), 3))
                     except Exception:
                         pass
-                sf = redpy_meta.get('scale_factor')
-                if sf is not None and np.isfinite(float(sf)) and float(sf) > 0:
-                    amps_by_scnl.setdefault(k, []).append(float(sf))
+                norm_mode = str(redpy_meta.get('normalize_mode', '') or '').strip().lower()
+                was_normed = redpy_meta.get('normalized', None)
+                sf_raw = redpy_meta.get('scale_factor')
+                try:
+                    sf_val = float(sf_raw) if sf_raw is not None else float('nan')
+                except (TypeError, ValueError):
+                    sf_val = float('nan')
+
+                # Case 1: Traces were NOT normalized in the aligned stream -> direct peak is exact
+                if was_normed is False or norm_mode == 'none':
+                    if np.isfinite(direct_peak) and direct_peak > NORM_ZERO_FLOOR:
+                        amps_by_scnl.setdefault(k, []).append(direct_peak)
+                # Case 2: Normalized by RMS -> convert RMS scale_factor back to physical peak
+                elif norm_mode == 'rms' and np.isfinite(sf_val) and sf_val > 0.0:
+                    arr_rms = float(np.sqrt(np.nanmean(centered * centered)))
+                    if np.isfinite(arr_rms) and arr_rms > NORM_ZERO_FLOOR and np.isfinite(direct_peak):
+                        amps_by_scnl.setdefault(k, []).append(sf_val * (direct_peak / arr_rms))
+                    else:
+                        amps_by_scnl.setdefault(k, []).append(sf_val)
+                # Case 3: Normalized by window_amp / peak -> scale_factor is physical peak
+                elif np.isfinite(sf_val) and sf_val > 0.0:
+                    # Guard legacy un-normalized .pkl without 'normalized' key where sf==1.0
+                    if was_normed is None and abs(sf_val - 1.0) < 1e-9 and np.isfinite(direct_peak) and direct_peak > 2.0:
+                        amps_by_scnl.setdefault(k, []).append(direct_peak)
+                    else:
+                        amps_by_scnl.setdefault(k, []).append(sf_val)
+                elif np.isfinite(direct_peak) and direct_peak > NORM_ZERO_FLOOR:
+                    amps_by_scnl.setdefault(k, []).append(direct_peak)
             else:
-                peak = float(np.nanmax(np.abs(arr - np.nanmean(arr))))
-                if np.isfinite(peak) and peak > 0:
-                    amps_by_scnl.setdefault(k, []).append(peak)
+                if np.isfinite(direct_peak) and direct_peak > NORM_ZERO_FLOOR:
+                    amps_by_scnl.setdefault(k, []).append(direct_peak)
 
     mats: Dict[Tuple[str, str, str, str], np.ndarray] = {}
     for k, arr_list in traces_by_scnl.items():
@@ -716,6 +905,7 @@ def _load_redpy_stack_file(
     warnings_list: List[str],
     log: logging.Logger,
 ) -> Optional[TemplateBankEntry]:
+    ''' Load a ``psysmon_redpy`` stacked family (``.mseed`` + sibling ``.npz`` / ``_meta.csv``). '''
     dir_path = os.path.dirname(mseed_path)
     base = os.path.basename(mseed_path)
     m = re.match(r'^(fam(\d+))_stack\.mseed$', base, re.IGNORECASE)
@@ -733,6 +923,8 @@ def _load_redpy_stack_file(
     post_sec = 0.0
     fmin = 0.0
     fmax = 0.0
+    norm_mode = ''
+    norm_stack_out = False
     meta: Dict[str, Any] = {}
 
     if os.path.isfile(npz_path):
@@ -745,6 +937,13 @@ def _load_redpy_stack_file(
                 fmin = float(z['fmin'])
             if 'fmax' in z:
                 fmax = float(z['fmax'])
+            if 'normalize_mode' in z:
+                nm = str(z['normalize_mode'].item() if z['normalize_mode'].ndim == 0 else z['normalize_mode'])
+                norm_mode = nm.strip().lower()
+                meta['normalize_mode'] = norm_mode
+            if 'normalize_stack_output' in z:
+                norm_stack_out = bool(z['normalize_stack_output'])
+                meta['normalize_stack_output'] = norm_stack_out
             if 'align_mode' in z:
                 am = str(z['align_mode'].item() if z['align_mode'].ndim == 0 else z['align_mode'])
                 meta['align_mode'] = am
@@ -761,7 +960,7 @@ def _load_redpy_stack_file(
                 if op.strip().lower() == 'pws':
                     log.info(
                         "Template %s uses phase-weighted stack (pws); physical amplitudes "
-                        "will be drawn from sibling _meta.csv when available.",
+                        "will be drawn from sibling _meta.csv / aligned streams when available.",
                         fam_prefix,
                     )
 
@@ -773,11 +972,18 @@ def _load_redpy_stack_file(
     channels: List[TemplateChannel] = []
     for tr in st:
         k = scnl_key(tr.stats.network, tr.stats.station, tr.stats.location, tr.stats.channel)
-        ramp = csv_amps.get(k, al_amps.get(k, float('nan')))
+        arr = np.asarray(tr.data, dtype=np.float64)
+        ramp = _resolve_redpy_channel_ref_amp(
+            stack_data=arr,
+            csv_scale=csv_amps.get(k, float('nan')),
+            aligned_peak=al_amps.get(k, float('nan')),
+            normalize_mode=norm_mode,
+            normalize_stack_output=norm_stack_out,
+        )
         channels.append(TemplateChannel(
             network=k[0], station=k[1], location=k[2], channel=k[3],
             sampling_rate=float(tr.stats.sampling_rate),
-            data=np.asarray(tr.data, dtype=np.float64),
+            data=arr,
             moveout_sec=0.0,
             pre_sec=pre_sec,
             ref_amp=ramp,
@@ -810,6 +1016,7 @@ def _load_redpy_stack_npz_only(
     warnings_list: List[str],
     log: logging.Logger,
 ) -> Optional[TemplateBankEntry]:
+    ''' Load a standalone ``psysmon_redpy`` ``famNNNNN_stack.npz`` archive. '''
     base = os.path.basename(npz_path)
     m = re.match(r'^(fam(\d+))_stack\.npz$', base, re.IGNORECASE)
     tid = m.group(1) if m else os.path.splitext(base)[0]
@@ -820,12 +1027,22 @@ def _load_redpy_stack_npz_only(
     dir_path = os.path.dirname(npz_path)
     meta_csv_path = os.path.join(dir_path, f'{tid}_aligned_events_meta.csv')
     known_times, csv_amps = _harvest_redpy_meta_csv(meta_csv_path)
+    aligned_mats, _al_srs, al_known, al_amps = _load_aligned_events_for_family(dir_path, tid)
+    if not known_times and al_known:
+        known_times = al_known
 
+    norm_mode = ''
+    norm_stack_out = False
     with np.load(npz_path, allow_pickle=True) as z:
         pre_sec = float(z['pre_sec']) if 'pre_sec' in z else 0.0
         post_sec = float(z['post_sec']) if 'post_sec' in z else 0.0
         fmin = float(z['fmin']) if 'fmin' in z else 0.0
         fmax = float(z['fmax']) if 'fmax' in z else 0.0
+        if 'normalize_mode' in z:
+            nm = str(z['normalize_mode'].item() if z['normalize_mode'].ndim == 0 else z['normalize_mode'])
+            norm_mode = nm.strip().lower()
+        if 'normalize_stack_output' in z:
+            norm_stack_out = bool(z['normalize_stack_output'])
         ch_strs = [str(x) for x in np.asarray(z['channels']).ravel()] if 'channels' in z else []
         srs = np.asarray(z['samprates'], dtype=np.float64).ravel() if 'samprates' in z else np.full(len(ch_strs), 100.0)
         stacks = z['stacks'] if 'stacks' in z else (z['stack'] if 'stack' in z else None)
@@ -839,13 +1056,20 @@ def _load_redpy_stack_npz_only(
     for i in range(stacks_arr.shape[0]):
         k = parse_scnl_string(ch_strs[i]) if i < len(ch_strs) else ('', f'CH{i}', '', 'HHZ')
         sr = float(srs[i]) if i < srs.size else float(srs[0])
+        ramp = _resolve_redpy_channel_ref_amp(
+            stack_data=stacks_arr[i],
+            csv_scale=csv_amps.get(k, float('nan')),
+            aligned_peak=al_amps.get(k, float('nan')),
+            normalize_mode=norm_mode,
+            normalize_stack_output=norm_stack_out,
+        )
         channels.append(TemplateChannel(
             network=k[0], station=k[1], location=k[2], channel=k[3],
             sampling_rate=sr,
             data=stacks_arr[i],
             moveout_sec=0.0,
             pre_sec=pre_sec,
-            ref_amp=csv_amps.get(k, float('nan')),
+            ref_amp=ramp,
         ))
     if not channels:
         return None
@@ -863,6 +1087,7 @@ def _load_redpy_stack_npz_only(
         fmin=fmin,
         fmax=fmax,
         known_event_times_utc=known_times,
+        aligned_events=aligned_mats if aligned_mats else None,
     )
 
 
@@ -874,6 +1099,9 @@ def _load_redpy_aligned_family(
     warnings_list: List[str],
     log: logging.Logger,
 ) -> Optional[TemplateBankEntry]:
+    ''' Load a ``psysmon_redpy`` aligned-event gather and compute a vectorized
+    unit-norm linear stack for MFD alongside ``aligned_events`` for SVD subspace.
+    '''
     fam_num = _extract_fam_num(fam_prefix)
     if not template_matches_filter(fam_prefix, fam_num, parsed_filter):
         return None
@@ -888,29 +1116,32 @@ def _load_redpy_aligned_family(
     csv_known, csv_amps = _harvest_redpy_meta_csv(meta_csv_path)
     known_times = csv_known or al_known
 
-    # Estimate pre_sec from sibling stack npz if present, else 0.0
+    # Estimate pre_sec & normalize_mode from sibling stack npz if present
     pre_sec = 0.0
+    norm_mode = ''
     npz_path = os.path.join(dir_path, f'{fam_prefix}_stack.npz')
     if os.path.isfile(npz_path):
         try:
             with np.load(npz_path, allow_pickle=True) as z:
                 if 'pre_sec' in z:
                     pre_sec = float(z['pre_sec'])
+                if 'normalize_mode' in z:
+                    nm = str(z['normalize_mode'].item() if z['normalize_mode'].ndim == 0 else z['normalize_mode'])
+                    norm_mode = nm.strip().lower()
         except Exception:
             pass
 
     channels: List[TemplateChannel] = []
     for k, mat in sorted(mats.items()):
-        # Build normalized linear stack as representative MFD template
-        normed_rows = []
-        for r in range(mat.shape[0]):
-            u, nv = zero_mean_unit_norm(mat[r])
-            if nv > 1e-12:
-                normed_rows.append(u)
-        if not normed_rows:
+        stack = _vectorized_unit_norm_stack(mat)
+        if stack is None:
             continue
-        stack = np.mean(np.vstack(normed_rows), axis=0)
-        ramp = csv_amps.get(k, al_amps.get(k, float('nan')))
+        # Prefer direct physical peaks measured from aligned stream (al_amps)
+        # when normalize_mode is 'none' or 'rms'
+        if norm_mode in ('none', 'rms') and k in al_amps:
+            ramp = al_amps[k]
+        else:
+            ramp = al_amps.get(k, csv_amps.get(k, float('nan')))
         channels.append(TemplateChannel(
             network=k[0], station=k[1], location=k[2], channel=k[3],
             sampling_rate=sr_by_scnl[k],
@@ -1082,15 +1313,10 @@ def _load_redpy_h5_direct(
                     continue
                 mat = np.vstack(segs)
                 aligned_mats[k] = mat
-                # Unit-norm average stack (robust against large magnitude spread)
-                normed = []
-                for row_i in range(mat.shape[0]):
-                    u, nv = zero_mean_unit_norm(mat[row_i])
-                    if nv > 1e-12:
-                        normed.append(u)
-                if not normed:
+                # Vectorized unit-norm average stack (robust against large magnitude spread)
+                stack = _vectorized_unit_norm_stack(mat)
+                if stack is None:
                     continue
-                stack = np.mean(np.vstack(normed), axis=0)
                 med_amp = float(np.median(amps_by_ch[k])) if amps_by_ch[k] else float('nan')
                 channels.append(TemplateChannel(
                     network=k[0], station=k[1], location=k[2], channel=k[3],

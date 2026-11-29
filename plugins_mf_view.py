@@ -3,27 +3,33 @@
 # This file is part of psysmon_matchfilter.
 #
 '''
-Interactive Matched-Filter & SVD Subspace ViewPlugin for pSysmon TraceDisplay.
+Interactive Matched-Filter & SVD Subspace ViewPlugin for pSysmon ``TraceDisplay``.
 
-Shortcuts:
-  - CTRL+M : Toggle MatchedFilterView display strip
-  - ALT+M  : Toggle MatchedFilterView preferences dock
+Shortcuts
+---------
+- ``CTRL+M`` : Toggle ``MatchedFilterView`` display strip
+- ``ALT+M``  : Toggle ``MatchedFilterView`` scrollable preferences dock
 
-Design & Safety Guarantees:
-  - ZERO ``redpy``, ``eqcorrscan``, or ``matplotlib.pyplot`` imports (keeps
-    TraceDisplay's wxPython WXAgg backend 100% intact, even when inspecting
-    REDPy ``*.h5`` databases via direct read-only PyTables).
-  - Overrides ``buildFoldPanel()`` with ``ScrolledPrefEditPanel`` so all
-    preference groups & ActionItem buttons scroll cleanly on 14" screens.
-  - Caches loaded TemplateBank and computed scan curves; during interactive
-    pan/zoom scans ONLY ``selected_template`` unless ``show_all_template_markers``
-    is enabled (< 30 ms pan/zoom).
-  - Default ``display_mode = 'network_and_channel'`` overlays bold network score
-    on subtle per-channel score; switchable to ``network_only`` / ``channel_only``.
-  - Implements ``MatchedFilterViewNode.measure(event)`` for native pSysmon
-    ``MeasurePoint`` (``M``) crosshair readout (UTC time + network & channel score).
-  - Matplotlib 3.10-safe ``plot_annotation_vline/vspan`` & ``clear_annotation_artist``
-    plus vectorized min/max decimation for smooth 24-hour TraceDisplay zoom.
+Design, Performance & Safety Guarantees (v0.2.0)
+------------------------------------------------
+- **Backend Isolation**: ZERO ``redpy``, ``eqcorrscan``, or ``matplotlib.pyplot``
+  imports (protects ``TraceDisplay``'s wxPython ``WXAgg`` backend even when
+  reading REDPy ``*.h5`` databases directly via read-only PyTables).
+- **Physical ``m/s`` Cache Accuracy**: ``compute_stream_fingerprint`` formats
+  sample values and 64-point RMS in scientific notation (``:.6e``), eliminating
+  stale cached curves when adjusting ``ProcessingStack`` bandpass filters on
+  restituted ``m/s`` streams (< 5e-7). Template bank caching uses
+  ``path_content_mtime`` so in-place template overwrites reload automatically.
+- **Dense Stick-Slip Burst Rendering (< 20 ms)**: Replaces per-detection
+  ``axes.axvline()`` loops with **3 vectorized ``axes.vlines()``
+  ``LineCollection``s** (new, known, other) using ``get_xaxis_transform()`` so
+  viewing 2,000+ rapid stick-slip detections never freezes pan/zoom.
+- **O(1) ``MeasurePoint`` (``M``) Readout**: Uses direct index arithmetic
+  ``round((x - t0) * sr)`` (~1 us) instead of scanning up to 8.64M timestamps.
+- **Full Strategy A/B & ``n_workers`` Tuning**: Exposes physical amplitude limits
+  (``TextEditPrefItem`` accepting both counts and scientific ``m/s``), Strategy B
+  masking, ``n_workers`` core control, ``amp-rej`` HUD counter, and 1-click
+  ``Export Preset JSON...`` for direct transfer to ``MatchedFilterDetectorNode``.
 '''
 
 from __future__ import annotations
@@ -44,7 +50,8 @@ from .mf_subspace import scan_subspace_scipy
 from .mf_templates import TemplateBank, load_template_bank
 from .mf_utils import (
     build_scrolled_pref_panel,
-    normalize_location,
+    parse_optional_float,
+    path_content_mtime,
     save_mf_preset,
     scnl_key,
 )
@@ -89,21 +96,36 @@ def decimate_minmax_for_plot(
 
 
 def compute_stream_fingerprint(stream: Optional[Stream]) -> Tuple[Any, ...]:
-    ''' Fast fingerprint of displayed procStream to invalidate score cache on pan/filter. '''
+    ''' Fast scientific-notation fingerprint of ``procStream`` to invalidate cached
+    score curves reliably on pan/zoom or ``ProcessingStack`` bandpass edits,
+    even for nanometric restituted ``m/s`` streams (< 5e-7).
+    '''
     if stream is None or len(stream) == 0:
         return ()
     sig = []
     for tr in stream:
         n = int(tr.stats.npts)
-        mid = float(tr.data[n // 2]) if n > 0 and np.isfinite(tr.data[n // 2]) else 0.0
-        first = float(tr.data[0]) if n > 0 and np.isfinite(tr.data[0]) else 0.0
+        raw = tr.data
+        arr = np.ma.filled(raw, 0.0) if np.ma.isMaskedArray(raw) else np.asarray(raw)
+        if n > 0:
+            v0 = float(arr[0])
+            vm = float(arr[n // 2])
+            first = v0 if np.isfinite(v0) else 0.0
+            mid = vm if np.isfinite(vm) else 0.0
+            step = max(1, n // 64)
+            sub = np.asarray(arr[::step], dtype=np.float64)
+            fin = sub[np.isfinite(sub)]
+            rms = float(np.sqrt(np.mean(fin * fin))) if fin.size else 0.0
+        else:
+            first, mid, rms = 0.0, 0.0, 0.0
         sig.append((
             tr.id,
             round(float(tr.stats.starttime.timestamp), 4),
             n,
             round(float(tr.stats.sampling_rate), 4),
-            round(first, 6),
-            round(mid, 6),
+            f"{first:.6e}",
+            f"{mid:.6e}",
+            f"{rms:.6e}",
         ))
     return tuple(sorted(sig))
 
@@ -115,9 +137,10 @@ def run_view_scan(
     selected_template: str = '',
     show_all_template_markers: bool = False,
 ) -> Tuple[Optional[TemplateScanResult], List[Dict[str, Any]]]:
-    ''' Run fast scipy_fft scan for TraceDisplay view (primary template + optional all markers).
+    ''' Run fast ``scipy_fft`` scan for ``TraceDisplay`` view (primary template +
+    optional markers from all templates), honoring Strategy A/B limits and ``n_workers``.
 
-    Returns (primary_result, other_template_detections).
+    Returns ``(primary_result, other_template_detections)``.
     '''
     if stream is None or len(stream) == 0 or len(template_bank) == 0:
         return None, []
@@ -131,6 +154,36 @@ def run_view_scan(
     else:
         active_bank = TemplateBank(entries=[primary_entry], source_path=template_bank.source_path)
 
+    min_amp = parse_optional_float(params.get('min_peak_amp'), field_name='min_peak_amp')
+    max_amp = parse_optional_float(params.get('max_peak_amp'), field_name='max_peak_amp')
+    max_rel = parse_optional_float(params.get('max_rel_amp_ratio'), field_name='max_rel_amp_ratio')
+    mask_lim = parse_optional_float(params.get('pre_amp_mask_limit'), field_name='pre_amp_mask_limit')
+
+    common_kwargs = dict(
+        threshold_mode=str(params.get('threshold_mode', 'mad_and_floor')),
+        mad_multiplier=float(params.get('mad_multiplier', 8.0)),
+        min_score_floor=float(params.get('min_score_floor', 0.35)),
+        min_chans_active=int(params.get('min_chans_active', 2)),
+        trig_int_sec=float(params.get('trig_int_sec', 5.0)),
+        known_event_tol_sec=float(params.get('known_event_tol_sec', 2.0)),
+        ignore_network_location=bool(params.get('ignore_network_location', False)),
+        pre_filter_mode=str(params.get('pre_filter_mode', 'none')),
+        fmin=float(params.get('fmin', 1.0)),
+        fmax=float(params.get('fmax', 10.0)),
+        use_1bit=bool(params.get('use_1bit', False)),
+        fft_len=int(params.get('fft_len', 8192)),
+        return_per_channel=True,
+        keep_continuous_curves=True,
+        n_workers=int(params.get('n_workers', 0)),
+        min_peak_amp=min_amp,
+        max_peak_amp=max_amp,
+        max_rel_amp_ratio=max_rel,
+        amp_gate_stat=str(params.get('amp_gate_stat', 'median')),
+        pre_amp_mask_mode=str(params.get('pre_amp_mask_mode', 'off')),
+        pre_amp_mask_limit=mask_lim,
+        pre_amp_mask_pad_sec=float(params.get('pre_amp_mask_pad_sec', 0.5)),
+    )
+
     mode = str(params.get('detection_mode', 'mfd')).strip().lower()
     if mode == 'subspace':
         res_map = scan_subspace_scipy(
@@ -139,37 +192,13 @@ def run_view_scan(
             subspace_aggregation=str(params.get('subspace_aggregation', 'per_channel')),
             subspace_energy_threshold=float(params.get('subspace_energy_threshold', 0.90)),
             subspace_max_dim=int(params.get('subspace_max_dim', 5)),
-            threshold_mode=str(params.get('threshold_mode', 'mad_and_floor')),
-            mad_multiplier=float(params.get('mad_multiplier', 8.0)),
-            min_score_floor=float(params.get('min_score_floor', 0.35)),
-            min_chans_active=int(params.get('min_chans_active', 2)),
-            trig_int_sec=float(params.get('trig_int_sec', 5.0)),
-            known_event_tol_sec=float(params.get('known_event_tol_sec', 2.0)),
-            ignore_network_location=bool(params.get('ignore_network_location', False)),
-            pre_filter_mode=str(params.get('pre_filter_mode', 'none')),
-            fmin=float(params.get('fmin', 1.0)),
-            fmax=float(params.get('fmax', 10.0)),
-            use_1bit=bool(params.get('use_1bit', False)),
-            fft_len=int(params.get('fft_len', 8192)),
-            return_per_channel=True,
+            **common_kwargs,
         )
     else:
         res_map = scan_mfd_scipy(
             stream=stream,
             template_bank=active_bank,
-            threshold_mode=str(params.get('threshold_mode', 'mad_and_floor')),
-            mad_multiplier=float(params.get('mad_multiplier', 8.0)),
-            min_score_floor=float(params.get('min_score_floor', 0.35)),
-            min_chans_active=int(params.get('min_chans_active', 2)),
-            trig_int_sec=float(params.get('trig_int_sec', 5.0)),
-            known_event_tol_sec=float(params.get('known_event_tol_sec', 2.0)),
-            ignore_network_location=bool(params.get('ignore_network_location', False)),
-            pre_filter_mode=str(params.get('pre_filter_mode', 'none')),
-            fmin=float(params.get('fmin', 1.0)),
-            fmax=float(params.get('fmax', 10.0)),
-            use_1bit=bool(params.get('use_1bit', False)),
-            fft_len=int(params.get('fft_len', 8192)),
-            return_per_channel=True,
+            **common_kwargs,
         )
 
     primary_res = res_map.get(primary_entry.template_id)
@@ -189,7 +218,7 @@ def run_view_scan(
 if psysmon.wx_available:
 
     class MatchedFilterView(ViewPlugin):
-        ''' Interactive TraceDisplay ViewPlugin for matched-filter & subspace tuning. '''
+        ''' Interactive ``TraceDisplay`` ViewPlugin for matched-filter & subspace tuning. '''
         nodeClass = 'TraceDisplay'
 
         def __init__(self):
@@ -255,7 +284,7 @@ if psysmon.wx_available:
                 label='crop pre-ref [s] (0=full)',
                 value=0.0,
                 limit=(0.0, 300.0),
-                increment=0.5,
+                increment=0.10,
                 digits=2,
             ))
             tpl_grp.add_item(preferences_manager.FloatSpinPrefItem(
@@ -263,7 +292,7 @@ if psysmon.wx_available:
                 label='crop post-ref [s] (0=full)',
                 value=0.0,
                 limit=(0.0, 600.0),
-                increment=0.5,
+                increment=0.10,
                 digits=2,
             ))
             tpl_grp.add_item(preferences_manager.CheckBoxPrefItem(
@@ -312,8 +341,8 @@ if psysmon.wx_available:
                 name='trig_int_sec',
                 label='min peak spacing [s]',
                 value=5.0,
-                limit=(0.1, 600.0),
-                increment=0.5,
+                limit=(0.05, 600.0),
+                increment=0.10,
                 digits=2,
             ))
             det_grp.add_item(preferences_manager.FloatSpinPrefItem(
@@ -330,8 +359,56 @@ if psysmon.wx_available:
                 value=False,
             ))
 
-            # Group 3: Subspace & Pre-Filter
-            sub_grp = page.add_group('Subspace & Pre-Filter')
+            # Group 3: Amplitude & Transient Limits (Optional)
+            amp_grp = page.add_group('Amplitude & Transient Limits')
+            amp_grp.add_item(preferences_manager.TextEditPrefItem(
+                name='max_peak_amp',
+                label='max peak amp (0/blank=off)',
+                value='',
+                tool_tip='Strategy A upper ceiling (raw counts like 800 or physical m/s like 5e-6).',
+            ))
+            amp_grp.add_item(preferences_manager.TextEditPrefItem(
+                name='min_peak_amp',
+                label='min peak amp (0/blank=off)',
+                value='',
+                tool_tip='Optional Strategy A lower floor in stream units.',
+            ))
+            amp_grp.add_item(preferences_manager.FloatSpinPrefItem(
+                name='max_rel_amp_ratio',
+                label='max rel amp ratio (0=off)',
+                value=0.0,
+                limit=(0.0, 10000.0),
+                increment=0.5,
+                digits=2,
+            ))
+            amp_grp.add_item(preferences_manager.SingleChoicePrefItem(
+                name='amp_gate_stat',
+                label='amp gate stat',
+                value='median',
+                limit=('median', 'max'),
+            ))
+            amp_grp.add_item(preferences_manager.SingleChoicePrefItem(
+                name='pre_amp_mask_mode',
+                label='pre-mask mode (Strategy B)',
+                value='off',
+                limit=('off', 'abs_amp', 'rel_template'),
+            ))
+            amp_grp.add_item(preferences_manager.TextEditPrefItem(
+                name='pre_amp_mask_limit',
+                label='pre-mask limit (amp/factor)',
+                value='',
+            ))
+            amp_grp.add_item(preferences_manager.FloatSpinPrefItem(
+                name='pre_amp_mask_pad_sec',
+                label='pre-mask pad [s]',
+                value=0.5,
+                limit=(0.0, 60.0),
+                increment=0.10,
+                digits=2,
+            ))
+
+            # Group 4: Subspace, Pre-Filter & Workers
+            sub_grp = page.add_group('Subspace, Pre-Filter & Workers')
             sub_grp.add_item(preferences_manager.SingleChoicePrefItem(
                 name='subspace_aggregation',
                 label='subspace aggregation',
@@ -374,8 +451,15 @@ if psysmon.wx_available:
                 increment=0.5,
                 digits=2,
             ))
+            sub_grp.add_item(preferences_manager.IntegerSpinPrefItem(
+                name='n_workers',
+                label='worker threads (0=auto, max 4)',
+                value=0,
+                limit=(0, 64),
+                tool_tip='Cores occupied on long TraceDisplay windows (>43 min); short windows run inline.',
+            ))
 
-            # Group 4: Display & Actions
+            # Group 5: Display & Actions
             disp_grp = page.add_group('Display & Actions')
             disp_grp.add_item(preferences_manager.SingleChoicePrefItem(
                 name='display_mode',
@@ -495,12 +579,20 @@ if psysmon.wx_available:
                 'trig_int_sec': float(get('trig_int_sec') or 5.0),
                 'known_event_tol_sec': float(get('known_event_tol_sec') or 2.0),
                 'use_1bit': bool(get('use_1bit')),
+                'max_peak_amp': str(get('max_peak_amp') or '').strip(),
+                'min_peak_amp': str(get('min_peak_amp') or '').strip(),
+                'max_rel_amp_ratio': float(get('max_rel_amp_ratio') or 0.0),
+                'amp_gate_stat': str(get('amp_gate_stat') or 'median'),
+                'pre_amp_mask_mode': str(get('pre_amp_mask_mode') or 'off'),
+                'pre_amp_mask_limit': str(get('pre_amp_mask_limit') or '').strip(),
+                'pre_amp_mask_pad_sec': float(get('pre_amp_mask_pad_sec') or 0.5),
                 'subspace_aggregation': str(get('subspace_aggregation') or 'per_channel'),
                 'subspace_energy_threshold': float(get('subspace_energy_threshold') or 0.90),
                 'subspace_max_dim': int(get('subspace_max_dim') or 5),
                 'pre_filter_mode': str(get('pre_filter_mode') or 'none'),
                 'fmin': float(get('fmin') or 1.0),
                 'fmax': float(get('fmax') or 10.0),
+                'n_workers': int(get('n_workers') or 0),
                 'display_mode': str(get('display_mode') or 'network_and_channel'),
                 'show_all_template_markers': bool(get('show_all_template_markers')),
                 'backend': 'scipy_fft',
@@ -512,10 +604,7 @@ if psysmon.wx_available:
             if not src or not os.path.exists(os.path.expanduser(src)):
                 return None
             abs_src = os.path.abspath(os.path.expanduser(src))
-            try:
-                mtime = float(os.path.getmtime(abs_src))
-            except OSError:
-                mtime = 0.0
+            mtime = path_content_mtime(abs_src)
             key = (
                 abs_src, mtime, params['family_filter'],
                 params['crop_pre_sec'], params['crop_post_sec'], params['use_1bit'],
@@ -568,9 +657,13 @@ if psysmon.wx_available:
                     params['mad_multiplier'], params['min_score_floor'],
                     params['min_chans_active'], params['trig_int_sec'],
                     params['known_event_tol_sec'], params['ignore_network_location'],
+                    params['max_peak_amp'], params['min_peak_amp'],
+                    params['max_rel_amp_ratio'], params['amp_gate_stat'],
+                    params['pre_amp_mask_mode'], params['pre_amp_mask_limit'],
+                    params['pre_amp_mask_pad_sec'],
                     params['subspace_aggregation'], params['subspace_energy_threshold'],
                     params['subspace_max_dim'], params['pre_filter_mode'],
-                    params['fmin'], params['fmax'],
+                    params['fmin'], params['fmax'], params['n_workers'],
                 )
                 if self._scan_cache_key != scan_key:
                     primary_res, other_dets = run_view_scan(
@@ -622,7 +715,9 @@ if psysmon.wx_available:
 
 
     class MatchedFilterViewNode(psy_viewnode.ViewNode):
-        ''' Single-channel TraceDisplay ViewNode rendering matched-filter / subspace curves. '''
+        ''' Single-channel ``TraceDisplay`` ``ViewNode`` rendering score curves &
+        vectorized ``vlines`` detection markers.
+        '''
 
         def __init__(self, parent=None, id=wx.ID_ANY, parent_viewport=None, name=None, **kwargs):
             psy_viewnode.ViewNode.__init__(
@@ -640,8 +735,10 @@ if psysmon.wx_available:
             self._floor_line = None
             self._hud_text = None
             self._dynamic_artists: List[Any] = []
-            # Full-resolution arrays cached for native MeasurePoint (M) readout
+            # Full-resolution arrays + O(1) grid metadata for MeasurePoint ('M')
             self._measure_times: Optional[np.ndarray] = None
+            self._measure_t0: Optional[float] = None
+            self._measure_sr: Optional[float] = None
             self._measure_net: Optional[np.ndarray] = None
             self._measure_ch: Optional[np.ndarray] = None
             self._measure_mode: str = 'mfd'
@@ -666,6 +763,8 @@ if psysmon.wx_available:
         ) -> None:
             self._clear_dynamic_artists()
             self._measure_times = None
+            self._measure_t0 = None
+            self._measure_sr = None
             self._measure_net = None
             self._measure_ch = None
 
@@ -680,7 +779,9 @@ if psysmon.wx_available:
 
             self._measure_mode = scan_result.detection_mode
             n = int(scan_result.network_score.size)
-            times = scan_result.grid_starttime.timestamp + np.arange(n, dtype=np.float64) / scan_result.grid_sr
+            t0_f = float(scan_result.grid_starttime.timestamp)
+            sr_f = float(scan_result.grid_sr)
+            times = t0_f + np.arange(n, dtype=np.float64) / sr_f
             net_arr = scan_result.network_score
 
             # Resolve per-channel curve (exact SCNL first, optional (sta, cha) fallback)
@@ -692,6 +793,8 @@ if psysmon.wx_available:
                         break
 
             self._measure_times = times
+            self._measure_t0 = t0_f
+            self._measure_sr = sr_f
             self._measure_net = net_arr
             self._measure_ch = ch_arr
 
@@ -748,26 +851,49 @@ if psysmon.wx_available:
                 self._floor_line.set_ydata([min_score_floor, min_score_floor])
                 self._floor_line.set_visible(True)
 
-            # Vertical detection markers (primary template: crimson=new, steelblue=known)
-            n_new = 0
-            n_known = 0
+            # Vectorized vertical detection markers (<= 3 LineCollection artists total!
+            # Using get_xaxis_transform() spans y in [0, 1] across full axes height.)
+            new_xs: List[float] = []
+            known_xs: List[float] = []
             for det in scan_result.detections:
-                ts = float(det.get('detection_timestamp', UTCDateTime(det['detection_time_utc']).timestamp))
+                ts = (
+                    float(det['detection_timestamp'])
+                    if 'detection_timestamp' in det
+                    else float(UTCDateTime(det['detection_time_utc']).timestamp)
+                )
                 if bool(det.get('is_known_event', False)):
-                    n_known += 1
-                    vl = self.axes.axvline(x=ts, color='#1f77b4', linestyle='--', linewidth=1.05, alpha=0.80, zorder=5)
+                    known_xs.append(ts)
                 else:
-                    n_new += 1
-                    vl = self.axes.axvline(x=ts, color='#d62728', linestyle='-', linewidth=1.35, alpha=0.90, zorder=5)
-                self._dynamic_artists.append(vl)
+                    new_xs.append(ts)
 
-            # Optional faint markers for other loaded templates
-            for det in other_detections:
-                ts = float(det.get('detection_timestamp', UTCDateTime(det['detection_time_utc']).timestamp))
-                vl = self.axes.axvline(x=ts, color='#2ca02c', linestyle=':', linewidth=0.9, alpha=0.55, zorder=4)
-                self._dynamic_artists.append(vl)
+            xtrans = self.axes.get_xaxis_transform()
+            if known_xs:
+                lc_k = self.axes.vlines(
+                    known_xs, 0.0, 1.0, transform=xtrans,
+                    colors='#1f77b4', linestyles='--', linewidths=1.05, alpha=0.80, zorder=5,
+                )
+                self._dynamic_artists.append(lc_k)
+            if new_xs:
+                lc_n = self.axes.vlines(
+                    new_xs, 0.0, 1.0, transform=xtrans,
+                    colors='#d62728', linestyles='-', linewidths=1.35, alpha=0.90, zorder=5,
+                )
+                self._dynamic_artists.append(lc_n)
 
-            # Y-axis bounds (subspace in [0, 1.05], MFD in [-0.35, 1.05] or full data range)
+            if other_detections:
+                other_xs = [
+                    float(det['detection_timestamp'])
+                    if 'detection_timestamp' in det
+                    else float(UTCDateTime(det['detection_time_utc']).timestamp)
+                    for det in other_detections
+                ]
+                lc_o = self.axes.vlines(
+                    other_xs, 0.0, 1.0, transform=xtrans,
+                    colors='#2ca02c', linestyles=':', linewidths=0.9, alpha=0.55, zorder=4,
+                )
+                self._dynamic_artists.append(lc_o)
+
+            # Y-axis bounds (subspace in [0, 1.05], MFD in [-0.35, 1.05] or full range)
             if scan_result.detection_mode == 'subspace':
                 self.axes.set_ylim(-0.02, 1.05)
             else:
@@ -778,9 +904,13 @@ if psysmon.wx_available:
             med_s = f'{scan_result.median_score:.3f}' if np.isfinite(scan_result.median_score) else 'nan'
             mad_s = f'{scan_result.mad_score:.3f}' if np.isfinite(scan_result.mad_score) else 'nan'
             thr_s = f'{thr:.3f}' if np.isfinite(thr) else 'nan'
+            n_new = len(new_xs)
+            n_known = len(known_xs)
+            n_rej = int(getattr(scan_result, 'n_amp_rejected', 0) or 0)
+            rej_part = f" | amp-rej={n_rej}" if n_rej > 0 else ""
             hud = (
                 f"{scan_result.template_id} [{scan_result.detection_mode}] "
-                f"med={med_s} MAD={mad_s} thr={thr_s} | hits={n_new + n_known} ({n_new} new)"
+                f"med={med_s} MAD={mad_s} thr={thr_s} | hits={n_new + n_known} ({n_new} new){rej_part}"
             )
             self._update_hud(hud)
 
@@ -798,12 +928,18 @@ if psysmon.wx_available:
             else:
                 self._hud_text.set_text(text)
 
-        # Native pSysmon MeasurePoint ('M') tool support
+        # Native pSysmon MeasurePoint ('M') tool support (O(1) arithmetic lookup)
         def measure(self, event):
             ''' Return exact UTC time, network score, and per-channel score on click. '''
             if event is None or event.xdata is None or self._measure_times is None or self._measure_times.size == 0:
                 return None
-            idx = int(np.argmin(np.abs(self._measure_times - float(event.xdata))))
+            x_val = float(event.xdata)
+            t0_f = getattr(self, '_measure_t0', None)
+            sr_f = getattr(self, '_measure_sr', None)
+            if t0_f is not None and sr_f is not None and sr_f > 0.0:
+                idx = int(np.clip(round((x_val - t0_f) * sr_f), 0, self._measure_times.size - 1))
+            else:
+                idx = int(np.argmin(np.abs(self._measure_times - x_val)))
             snap_x = float(self._measure_times[idx])
             metric = 'z' if self._measure_mode == 'subspace' else 'CC'
             out = []

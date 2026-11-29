@@ -3,27 +3,37 @@
 # This file is part of psysmon_matchfilter.
 #
 '''
-MatchedFilterTemplateBuilderNode — EventLooper child node for building
+MatchedFilterTemplateBuilderNode — ``EventLooper`` child node for building
 moveout-aware multi-channel waveform templates from pSysmon SQL event catalogs
 and phase picks.
 
-Outputs per catalog event:
-  - Lossless FLOAT64 MiniSEED (tpl_<id>.mseed)
-  - Sibling NumPy metadata archive (tpl_<id>.npz) storing exact channel SCNLs,
-    moveout_sec, pre_sec, post_sec, ref_amp_by_ch, event_db_id, known_event_times_utc,
-    time_reference_mode, fmin, fmax
-  - Directory manifest (mf_templates_index.csv) directly consumable by
-    MatchedFilterDetectorNode and MatchedFilterView
-  - Native pSysmon ResultBag TableResult (mf_templates)
+Timing & Moveout Formulation
+----------------------------
+For each catalog event with onset ``ev_t0 = event.start_time``:
+  - ``time_reference_mode == 'event_start'``:
+        ``t_ref = ev_t0``, ``moveout_sec = 0.0`` on every channel.
+  - ``time_reference_mode == 'per_station_picks'``:
+        Queries pSysmon SQL ``pick`` table via ``mf_utils.load_event_picks_from_sql``
+        (bypassing upstream ``pick/core.py`` SQLAlchemy bugs, matching both
+        ``ev_id == event.db_id`` AND manual TraceDisplay picks with ``ev_id IS NULL``,
+        and inheriting Z-component picks across 3C E/N/Z channels of the same sensor):
+            ``t_ref = t_pick``,   ``moveout_sec = t_pick - ev_t0``.
 
-Design Safeguards:
-  - Uses mf_utils.load_event_picks_from_sql() (bypasses upstream pick/core.py
-    SQLAlchemy bugs, handles ev_id IS NULL manual TraceDisplay picks, calls
-    event.assign_channel_to_detections, and inherits picks across 3C E/N/Z).
-  - Exposes edge_buffer_sec + max_pick_offset_sec via pre_stream_length /
-    post_stream_length so EventLooper never truncates late station moveouts
-    or upstream ProcessingStack filter edges.
-  - Zero ActionItem in pref_manager (100% CollectionFileEncoder JSON-safe).
+Each valid channel is cut over ``[t_ref - pre_sec, t_ref + post_sec]``, storing:
+  - Lossless ``FLOAT64`` MiniSEED (``tpl_<id>.mseed``) preserving exact physical units
+    (raw counts or restituted ``m/s`` from an upstream ``ProcessingStack``).
+  - Sibling NumPy metadata archive (``tpl_<id>.npz``) storing ``channels``,
+    ``moveout_sec``, ``ref_amp_by_ch`` (exact demeaned peak amplitude per channel),
+    ``pre_sec``, ``post_sec``, ``known_event_times_utc``, ``fmin``, ``fmax``.
+  - Directory manifest (``mf_templates_index.csv``) and ``ResultBag`` table.
+
+Design Notes
+------------
+- Supports sub-second stick-slip templates (``post_sec`` down to ``0.10 s`` with
+  ``0.10 s`` spin increments) and nanometric physical traces (``NORM_ZERO_FLOOR = 1e-18``).
+- ``n_workers`` is intentionally omitted on this node because ``EventLooper``
+  feeds short single-event windows (1–30 s) sequentially (~2 ms/event, SQL & disk I/O bound).
+- Zero ``ActionItem`` in ``pref_manager`` (100% ``CollectionFileEncoder`` JSON-safe).
 '''
 
 from __future__ import annotations
@@ -48,6 +58,7 @@ from psysmon.core.preferences_manager import (
 )
 
 from .mf_utils import (
+    NORM_ZERO_FLOOR,
     format_scnl,
     load_event_picks_from_sql,
     match_station_channel,
@@ -60,7 +71,7 @@ from .mf_utils import (
 
 
 class MatchedFilterTemplateBuilderNode(package_nodes.LooperCollectionChildNode):
-    ''' EventLooper child node that cuts & indexes matched-filter templates. '''
+    ''' ``EventLooper`` child node that cuts & indexes moveout-aware templates. '''
 
     name = 'build matched-filter templates'
     mode = 'looper child'
@@ -126,18 +137,18 @@ class MatchedFilterTemplateBuilderNode(package_nodes.LooperCollectionChildNode):
             label='pre-reference time [s]',
             value=2.0,
             limit=(0.0, 300.0),
-            increment=0.5,
+            increment=0.10,
             digits=2,
-            tool_tip='Seconds kept before channel reference time (t_pick or event.start_time).',
+            tool_tip='Seconds kept before channel reference time (t_pick or event.start_time; e.g. 0.1–0.2 s for stick-slip bursts).',
         ))
         win_grp.add_item(FloatSpinPrefItem(
             name='post_sec',
             label='post-reference time [s]',
             value=8.0,
-            limit=(0.5, 600.0),
-            increment=0.5,
+            limit=(0.10, 600.0),
+            increment=0.10,
             digits=2,
-            tool_tip='Seconds kept after channel reference time (t_pick or event.start_time).',
+            tool_tip='Seconds kept after channel reference time (down to 0.10 s for short HF stick-slip pulses).',
         ))
         win_grp.add_item(FloatSpinPrefItem(
             name='edge_buffer_sec',
@@ -251,7 +262,7 @@ class MatchedFilterTemplateBuilderNode(package_nodes.LooperCollectionChildNode):
         buf = float(self.pref_manager.get_value('edge_buffer_sec') or 5.0)
         mode = str(self.pref_manager.get_value('time_reference_mode') or 'event_start').strip().lower()
         mv_pad = float(self.pref_manager.get_value('max_pick_offset_sec') or 10.0) if mode == 'per_station_picks' else 0.0
-        return max(0.5, post + buf + mv_pad)
+        return max(0.10, post + buf + mv_pad)
 
     # ------------------------------------------------------------------
     # EventLooper Lifecycle
@@ -396,7 +407,7 @@ class MatchedFilterTemplateBuilderNode(package_nodes.LooperCollectionChildNode):
             seg = np.asarray(data[idx0:idx1], dtype=np.float64).copy()
             seg_demean = seg - np.mean(seg)
             peak_amp = float(np.max(np.abs(seg_demean)))
-            if not np.isfinite(peak_amp) or peak_amp <= 1e-12:
+            if not np.isfinite(peak_amp) or peak_amp <= NORM_ZERO_FLOOR:
                 continue
 
             out_tr = Trace(data=seg)

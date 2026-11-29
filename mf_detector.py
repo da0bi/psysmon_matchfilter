@@ -3,25 +3,41 @@
 # This file is part of psysmon_matchfilter.
 #
 '''
-MatchedFilterDetectorNode — TimeWindowLooper child node for continuous
+MatchedFilterDetectorNode — ``TimeWindowLooper`` child node for continuous
 Matched-Filter Detection (MFD) and Harris (2006) SVD Subspace Detection.
 
-Features & Safeguards:
-  - Supports both vectorized overlap-save ``scipy_fft`` (default) and lazy-imported
-    live ``eqcorrscan`` (PR #615) benchmark backend.
-  - Supports MFD and SVD Subspace (``per_channel`` and exact ``joint_network``).
-  - Option A template source UI: ``template_source_dir`` (DirBrowsePrefItem) +
-    ``template_source_file`` (FileBrowsePrefItem, overrides dir if set), plus
-    optional TraceDisplay ``preset_file`` JSON import.
-  - Fast cached ``pre_stream_length`` / ``post_stream_length`` properties (< 1 ms).
-  - TimeWindowLooper ``chunked=True`` guard (checks both 'chunked' & 'process_chunked').
-  - Bounded top-K min-heap of new-detection waveform snippets captured during
-    ``execute()`` (< 5 MB RAM even on 1-year runs) for headless overlay plots.
-  - Global cross-window & cross-template deduplication in ``cleanup()``.
-  - Native pSysmon ResultBag CSVs, headless OO plots, and dedicated bulk SQL
-    EventCatalog (``mf_<run>``, ``author_uri='matchfilter'``, ``min_event_length>=1.01s``,
-    zero-padded ``fam_00001`` tag interop with ``RedpyFamilyStackNode``).
-  - Zero ActionItem in pref_manager (100% CollectionFileEncoder JSON-safe).
+Architecture & v0.2.0 Upgrades
+------------------------------
+1. **Multi-Core Time-Tiled Scanning (``n_workers``)**:
+   - User-configurable ``n_workers`` (``0 = auto -> min(4, cpu_count)``, or
+     explicit core count ``1..64``) controlling ``scipy_fft``, ``subspace``,
+     and ``eqcorrscan`` (``cores``).
+   - ``keep_continuous_curves=False`` frees continuous network/per-channel grids
+     immediately after each RAM-capped micro-batch (eliminating multi-GB RAM
+     growth while still computing on-peak ``per_channel_scores`` strings).
+   - Top-K new-detection overlay snippets (``float32``) are captured directly
+     during peak extraction while ``raw_amp_cache`` is hot (zero redundant 24 h
+     merges or bandpass re-filtering).
+2. **Physical Amplitude Limits (Strategies A & B)**:
+   - Strategy A (post-detection gates): ``max_peak_amp``, ``min_peak_amp``
+     (``TextEditPrefItem`` supporting both raw counts like ``'800'`` and
+     scientific-notation ``m/s`` like ``'5e-6'``), ``max_rel_amp_ratio``,
+     ``amp_gate_stat`` (``'median'`` default or ``'max'``).
+   - Strategy B (optional pre-correlation masking): ``pre_amp_mask_mode``
+     (``'off'`` default, ``'abs_amp'``, ``'rel_template'``),
+     ``pre_amp_mask_limit``, and ``pre_amp_mask_pad_sec``.
+3. **Opt-In Episode / Burst Clustering (``mf_burst_episodes.csv``)**:
+   - Default ``export_burst_episodes=False`` keeps general template-matching runs
+     identical to v0.1.0; when enabled, clusters temporally grouped detections
+     into episodes (``cv_iet``, ``mad_iet_sec``, ``iet_trend_ratio``,
+     ``amp_trend_ratio``), stamps ``episode_id`` (``ep_0001``) onto
+     ``mf_detections.csv``, shades episode spans on ``mf_timeline.png``,
+     publishes ``mf_burst_episodes`` to ``ResultBag``, and attaches ``ep_0001``
+     tags to exported SQL ``EventCatalog`` events.
+4. **pSysmon Integration Safeguards**:
+   - Fast cached ``pre_stream_length`` / ``post_stream_length`` (< 1 ms).
+   - ``TimeWindowLooper`` ``chunked=True`` guard & once-per-run filter/scale warnings.
+   - Zero ``ActionItem`` in ``pref_manager`` (100% ``CollectionFileEncoder`` JSON-safe).
 '''
 
 from __future__ import annotations
@@ -53,6 +69,7 @@ from .mf_core import (
     annotate_best_template,
     deduplicate_detections_per_template,
     scan_mfd_scipy,
+    summarize_detection_episodes,
 )
 from .mf_plots import (
     plot_detection_timeline,
@@ -61,14 +78,16 @@ from .mf_plots import (
     plot_top_detection_overlays,
 )
 from .mf_subspace import SubspaceBasis, scan_subspace_scipy
-from .mf_templates import TemplateBank, TemplateBankEntry, load_template_bank
+from .mf_templates import TemplateBank, load_template_bank
 from .mf_utils import (
+    MF_DETECTION_CSV_COLS,
+    MF_EPISODE_CSV_COLS,
+    MF_SUMMARY_CSV_COLS,
     check_stream_filter_mismatch,
     export_detections_to_psysmon_catalog,
     load_mf_preset,
-    match_template_channels_to_stream,
+    parse_optional_float,
     peek_template_padding,
-    prepare_continuous_trace,
     publish_mf_results,
     resolve_template_source_path,
     show_node_preferences,
@@ -76,7 +95,7 @@ from .mf_utils import (
 
 
 class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
-    ''' TimeWindowLooper child node running MFD or SVD Subspace detection. '''
+    ''' ``TimeWindowLooper`` child node running MFD or SVD Subspace detection. '''
 
     name = 'matched filter detector'
     mode = 'looper child'
@@ -92,12 +111,14 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
         self._template_bank: Optional[TemplateBank] = None
         self._basis_cache: Dict[str, SubspaceBasis] = {}
         self._all_detections: List[Dict[str, Any]] = []
+        self._amp_rejected_by_tpl: Dict[str, int] = {}
         self._top_snippets: Dict[str, List[Tuple[float, int, Dict[str, Any], Dict[Tuple[str, str, str, str], np.ndarray]]]] = {}
         self._snippet_seq: int = 0
         self._window_count: int = 0
         self._last_output_dir: Optional[str] = None
         self._chunked_checked: bool = False
         self._filter_mismatch_warned: bool = False
+        self._scale_mismatch_checked: bool = False
         self._effective_params: Dict[str, Any] = {}
 
     def _create_preferences(self) -> None:
@@ -152,16 +173,18 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             label='crop pre-ref [s] (0=full)',
             value=0.0,
             limit=(0.0, 300.0),
-            increment=0.5,
+            increment=0.10,
             digits=2,
+            tool_tip='Trim template start to this many seconds before reference (0=keep full; e.g. 0.1–0.2 s for stick-slip).',
         ))
         flt_grp.add_item(FloatSpinPrefItem(
             name='crop_post_sec',
             label='crop post-ref [s] (0=full)',
             value=0.0,
             limit=(0.0, 600.0),
-            increment=0.5,
+            increment=0.10,
             digits=2,
+            tool_tip='Trim template end to this many seconds after reference (0=keep full; e.g. 0.5–1.2 s for stick-slip).',
         ))
         flt_grp.add_item(CheckBoxPrefItem(
             name='ignore_network_location',
@@ -245,9 +268,10 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             name='trig_int_sec',
             label='minimum inter-detection spacing [s]',
             value=5.0,
-            limit=(0.1, 600.0),
-            increment=0.5,
+            limit=(0.05, 600.0),
+            increment=0.10,
             digits=2,
+            tool_tip='Minimum separation between adjacent peaks of the same template (down to 0.05 s for rapid stick-slip bursts).',
         ))
         d_grp.add_item(FloatSpinPrefItem(
             name='known_event_tol_sec',
@@ -263,6 +287,68 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             value=False,
         ))
 
+        amp_grp = det_page.add_group('Amplitude & Transient Limits (Optional)')
+        amp_grp.add_item(TextEditPrefItem(
+            name='max_peak_amp',
+            label='max peak amp (blank/0=off; e.g. 800 or 5e-6)',
+            value='',
+            tool_tip=(
+                'Strategy A post-detection upper amplitude ceiling in stream units '
+                '(raw counts or restituted m/s; scientific notation supported). Blank or 0 disables.'
+            ),
+        ))
+        amp_grp.add_item(TextEditPrefItem(
+            name='min_peak_amp',
+            label='min peak amp (blank/0=off)',
+            value='',
+            tool_tip='Optional Strategy A lower amplitude floor in stream units. Blank or 0 disables.',
+        ))
+        amp_grp.add_item(FloatSpinPrefItem(
+            name='max_rel_amp_ratio',
+            label='max relative amp ratio (0=off)',
+            value=0.0,
+            limit=(0.0, 10000.0),
+            increment=0.5,
+            digits=2,
+            tool_tip='Optional Strategy A ceiling on coherent rel_amp_ratio = A_coh / A_ref (e.g. 3.0 rejects events > 3x template).',
+        ))
+        amp_grp.add_item(SingleChoicePrefItem(
+            name='amp_gate_stat',
+            label='amplitude gate statistic',
+            value='median',
+            limit=('median', 'max'),
+            tool_tip=(
+                'median (default): Gate against median demeaned peak across unmasked channels (robust to single-station spikes).\n'
+                'max: Strict gate rejecting if ANY active channel exceeds max_peak_amp.'
+            ),
+        ))
+        amp_grp.add_item(SingleChoicePrefItem(
+            name='pre_amp_mask_mode',
+            label='Strategy B pre-correlation masking',
+            value='off',
+            limit=('off', 'abs_amp', 'rel_template'),
+            tool_tip=(
+                'off (default): No pre-correlation masking.\n'
+                'abs_amp: Mask samples exceeding pre_amp_mask_limit (same units as stream) before NCC.\n'
+                'rel_template: Mask samples exceeding pre_amp_mask_limit * template ref_amp before NCC.'
+            ),
+        ))
+        amp_grp.add_item(TextEditPrefItem(
+            name='pre_amp_mask_limit',
+            label='pre-mask ceiling (counts/m/s or factor)',
+            value='',
+            tool_tip='Threshold for Strategy B masking (absolute units for abs_amp; multiplier for rel_template).',
+        ))
+        amp_grp.add_item(FloatSpinPrefItem(
+            name='pre_amp_mask_pad_sec',
+            label='pre-mask symmetric pad [s]',
+            value=0.5,
+            limit=(0.0, 60.0),
+            increment=0.10,
+            digits=2,
+            tool_tip='Symmetric buffer dilated around masked giant transients before correlation.',
+        ))
+
         # === TAB 3: Subspace SVD ===
         sub_page = self.pref_manager.add_page('Subspace SVD')
 
@@ -273,7 +359,7 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             value='per_channel',
             limit=('per_channel', 'joint_network'),
             tool_tip=(
-                'per_channel (default): Independent SVD basis per channel (outage-resilient).\n'
+                'per_channel (default): Independent SVD basis per channel (outage- & Strategy-B-resilient).\n'
                 'joint_network: Multiplexed joint SVD basis (exact Harris 2006 / EQcorrscan parity).'
             ),
         ))
@@ -302,8 +388,19 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             value='scipy_fft',
             limit=('scipy_fft', 'eqcorrscan'),
             tool_tip=(
-                'scipy_fft (default): Overlap-save FFT with bounded RAM & mixed-rate support.\n'
+                'scipy_fft (default): Multi-core time-tiled overlap-save FFT with bounded RAM & mixed-rate support.\n'
                 'eqcorrscan: Live EQcorrscan (PR #615) benchmark adapter (lazy-imported).'
+            ),
+        ))
+        b_grp.add_item(IntegerSpinPrefItem(
+            name='n_workers',
+            label='worker threads / cores (0=auto, max 4)',
+            value=0,
+            limit=(0, 64),
+            tool_tip=(
+                'Number of CPU worker threads/cores to occupy.\n'
+                '0 = auto (min(4, CPU cores), optimal before memory-bandwidth saturation).\n'
+                '1 = strictly single-threaded; >1 = exact user core budget (also sets EQcorrscan cores).'
             ),
         ))
         b_grp.add_item(IntegerSpinPrefItem(
@@ -374,6 +471,45 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             value=False,
         ))
 
+        ep_grp = out_page.add_group('Episode / Burst Clustering (Optional)')
+        ep_grp.add_item(CheckBoxPrefItem(
+            name='export_burst_episodes',
+            label='export burst/swarm episodes (mf_burst_episodes.csv + ep_NNNN SQL tag)',
+            value=False,
+            tool_tip=(
+                'Opt-in post-processing clustering detections by inter-event time (IET).\n'
+                'Writes mf_burst_episodes.csv (cv_iet, mad_iet_sec, trend ratios), stamps\n'
+                'episode_id onto mf_detections.csv, shades episodes on mf_timeline.png,\n'
+                'and adds ep_0001 tags to exported SQL EventCatalog events.'
+            ),
+        ))
+        ep_grp.add_item(SingleChoicePrefItem(
+            name='episode_grouping',
+            label='episode grouping scope',
+            value='per_template',
+            limit=('per_template', 'network_all'),
+            tool_tip=(
+                'per_template (default): Cluster each template independently.\n'
+                'network_all: Cluster best-template detections across all templates combined.'
+            ),
+        ))
+        ep_grp.add_item(FloatSpinPrefItem(
+            name='episode_max_gap_sec',
+            label='max inter-event gap in episode [s]',
+            value=120.0,
+            limit=(1.0, 86400.0),
+            increment=10.0,
+            digits=1,
+            tool_tip='Split episodes whenever consecutive detections are separated by more than this gap (e.g. 30–120 s for stick-slip bursts; 600–3600 s for swarms).',
+        ))
+        ep_grp.add_item(IntegerSpinPrefItem(
+            name='episode_min_events',
+            label='minimum events per episode',
+            value=5,
+            limit=(2, 10000),
+            tool_tip='Minimum event count to record an episode in mf_burst_episodes.csv.',
+        ))
+
     def edit(self) -> None:
         show_node_preferences(self.pref_manager, title='Matched-Filter Detector Preferences')
 
@@ -403,12 +539,24 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             'trig_int_sec': float(get('trig_int_sec') or 5.0),
             'known_event_tol_sec': float(get('known_event_tol_sec') or 2.0),
             'use_1bit': bool(get('use_1bit')),
+            'max_peak_amp': str(get('max_peak_amp') or '').strip(),
+            'min_peak_amp': str(get('min_peak_amp') or '').strip(),
+            'max_rel_amp_ratio': float(get('max_rel_amp_ratio') or 0.0),
+            'amp_gate_stat': str(get('amp_gate_stat') or 'median'),
+            'pre_amp_mask_mode': str(get('pre_amp_mask_mode') or 'off'),
+            'pre_amp_mask_limit': str(get('pre_amp_mask_limit') or '').strip(),
+            'pre_amp_mask_pad_sec': float(get('pre_amp_mask_pad_sec') or 0.5),
             'subspace_aggregation': str(get('subspace_aggregation') or 'per_channel'),
             'subspace_energy_threshold': float(get('subspace_energy_threshold') or 0.90),
             'subspace_max_dim': int(get('subspace_max_dim') or 5),
             'backend': str(get('backend') or 'scipy_fft'),
+            'n_workers': int(get('n_workers') or 0),
             'fft_len': int(get('fft_len') or 8192),
             'eqcorrscan_subspace_chunk_sec': float(get('eqcorrscan_subspace_chunk_sec') or 3600.0),
+            'export_burst_episodes': bool(get('export_burst_episodes')),
+            'episode_grouping': str(get('episode_grouping') or 'per_template'),
+            'episode_max_gap_sec': float(get('episode_max_gap_sec') or 120.0),
+            'episode_min_events': int(get('episode_min_events') or 5),
         }
 
         preset_path = str(get('preset_file') or '').strip()
@@ -494,11 +642,12 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             )
         self.logger.info(
             "MatchedFilterDetectorNode initialized: %d templates loaded from %s "
-            "(mode=%s, backend=%s, threshold=%s).",
+            "(mode=%s, backend=%s, threshold=%s, n_workers=%s).",
             len(self._template_bank), src_path,
             self._effective_params['detection_mode'],
             self._effective_params['backend'],
             self._effective_params['threshold_mode'],
+            self._effective_params['n_workers'],
         )
 
     def _check_looper_chunked_guard(self, channels: Any) -> None:
@@ -527,67 +676,35 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                 int(self._effective_params['min_chans_active']),
             )
 
-    def _capture_top_k_snippets(
+    def _merge_window_snippets_into_heap(
         self,
-        stream: Stream,
-        scan_results: Dict[str, TemplateScanResult],
+        win_snippets: Dict[str, List[Tuple[float, Dict[str, Any], Dict[Tuple[str, str, str, str], np.ndarray]]]],
         top_k: int,
     ) -> None:
-        ''' Keep a bounded top-K min-heap of newly discovered waveform snippets per template. '''
-        if top_k <= 0 or self._template_bank is None:
+        ''' Merge directly captured per-window ``float32`` snippets into the
+        bounded top-K min-heap per template (preferring newly discovered events).
+
+        Eliminates the v0.1.0 bottleneck where ``_capture_top_k_snippets``
+        re-merged and re-filtered the entire 24 h stream per template.
+        '''
+        if top_k <= 0 or not win_snippets:
             return
-        p = self._effective_params
-        for tid, res in scan_results.items():
-            entry = self._template_bank.by_id(tid)
-            if entry is None or not res.detections:
+        for tid, cand_list in win_snippets.items():
+            if not cand_list:
                 continue
-            # Prefer newly discovered events; fall back to all if none new yet
-            candidates = [d for d in res.detections if not bool(d.get('is_known_event', False))]
-            if not candidates:
-                candidates = res.detections
-
+            new_cands = [item for item in cand_list if not bool(item[1].get('is_known_event', False))]
+            use_cands = new_cands if new_cands else cand_list
             heap = self._top_snippets.setdefault(tid, [])
-            matched = None
-            prepared_map: Dict[Tuple[str, str, str, str], Tuple[np.ndarray, UTCDateTime, float]] = {}
-
-            for det in candidates:
-                sc = float(det['score'])
-                if len(heap) >= top_k and sc <= heap[0][0]:
+            for sc, det, snip_map in use_cands:
+                sc_f = float(sc)
+                if len(heap) >= top_k and sc_f <= heap[0][0]:
                     continue
-                if matched is None:
-                    matched = match_template_channels_to_stream(
-                        entry.channels, stream,
-                        ignore_network_location=p['ignore_network_location'],
-                        log=self.logger,
-                    )
-                    efmin, efmax = float(p['fmin']), float(p['fmax'])
-                    if p['pre_filter_mode'] == 'template_band' and entry.fmin > 0 and entry.fmax > entry.fmin:
-                        efmin, efmax = float(entry.fmin), float(entry.fmax)
-                    for tch, tr in matched:
-                        arr, _v, t0, sr = prepare_continuous_trace(
-                            tr, target_sr=tch.sampling_rate,
-                            pre_filter_mode=p['pre_filter_mode'], fmin=efmin, fmax=efmax,
-                            use_1bit=False,
-                        )
-                        prepared_map[tch.scnl] = (arr, t0, sr)
-
-                t_det = UTCDateTime(det['detection_time_utc'])
-                snip_map: Dict[Tuple[str, str, str, str], np.ndarray] = {}
-                for tch in entry.channels[:6]:
-                    if tch.scnl not in prepared_map:
-                        continue
-                    arr, t0, sr = prepared_map[tch.scnl]
-                    idx0 = int(round(float((t_det + tch.moveout_sec - tch.pre_sec) - t0) * sr))
-                    idx1 = idx0 + tch.npts
-                    if 0 <= idx0 and idx1 <= arr.size:
-                        snip_map[tch.scnl] = arr[idx0:idx1].astype(np.float32, copy=True)
-
                 self._snippet_seq += 1
-                item = (sc, self._snippet_seq, dict(det), snip_map)
+                entry_item = (sc_f, self._snippet_seq, dict(det), snip_map)
                 if len(heap) < top_k:
-                    heapq.heappush(heap, item)
+                    heapq.heappush(heap, entry_item)
                 else:
-                    heapq.heapreplace(heap, item)
+                    heapq.heapreplace(heap, entry_item)
 
     def execute(
         self,
@@ -608,12 +725,15 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
         if stream is None or len(stream) == 0:
             return
 
+        p = self._effective_params
         self._check_looper_chunked_guard(channels)
         if not self._filter_mismatch_warned:
             self._filter_mismatch_warned = check_stream_filter_mismatch(
                 stream,
                 self._template_bank,
-                pre_filter_mode=self._effective_params['pre_filter_mode'],
+                pre_filter_mode=p['pre_filter_mode'],
+                manual_fmin=float(p.get('fmin', 0.0)),
+                manual_fmax=float(p.get('fmax', 0.0)),
                 log=self.logger,
             )
 
@@ -621,7 +741,29 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
         if process_limits is not None and len(process_limits) == 2:
             ownership = (UTCDateTime(process_limits[0]), UTCDateTime(process_limits[1]))
 
-        p = self._effective_params
+        want_plots = bool(self.pref_manager.get_value('generate_plots'))
+        top_k = int(self.pref_manager.get_value('top_k_plot_snippets') or 0) if want_plots else 0
+        win_snippets: Optional[Dict[str, List[Any]]] = {} if top_k > 0 else None
+
+        min_amp = parse_optional_float(p.get('min_peak_amp'), field_name='min_peak_amp')
+        max_amp = parse_optional_float(p.get('max_peak_amp'), field_name='max_peak_amp')
+        max_rel = parse_optional_float(p.get('max_rel_amp_ratio'), field_name='max_rel_amp_ratio')
+        mask_lim = parse_optional_float(p.get('pre_amp_mask_limit'), field_name='pre_amp_mask_limit')
+
+        common_v02_kwargs = dict(
+            n_workers=int(p.get('n_workers', 0)),
+            min_peak_amp=min_amp,
+            max_peak_amp=max_amp,
+            max_rel_amp_ratio=max_rel,
+            amp_gate_stat=str(p.get('amp_gate_stat', 'median')),
+            pre_amp_mask_mode=str(p.get('pre_amp_mask_mode', 'off')),
+            pre_amp_mask_limit=mask_lim,
+            pre_amp_mask_pad_sec=float(p.get('pre_amp_mask_pad_sec', 0.5)),
+            keep_continuous_curves=False,  # Headless looper: 0 B continuous grid retention!
+            snippet_out_by_tid=win_snippets,
+            skip_scale_check=self._scale_mismatch_checked,
+        )
+
         t_wall = time.time()
         mode = str(p['detection_mode']).strip().lower()
         backend = str(p['backend']).strip().lower()
@@ -649,6 +791,7 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                     ownership_limits=ownership,
                     basis_cache=self._basis_cache,
                     log=self.logger,
+                    **common_v02_kwargs,
                 )
             else:
                 scan_res = scan_mfd_eqcorrscan(
@@ -667,6 +810,7 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                     use_1bit=p['use_1bit'],
                     ownership_limits=ownership,
                     log=self.logger,
+                    **common_v02_kwargs,
                 )
         else:
             if mode == 'subspace':
@@ -689,9 +833,10 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                     use_1bit=p['use_1bit'],
                     fft_len=p['fft_len'],
                     ownership_limits=ownership,
-                    return_per_channel=True,
+                    return_per_channel=False,
                     basis_cache=self._basis_cache,
                     log=self.logger,
+                    **common_v02_kwargs,
                 )
             else:
                 scan_res = scan_mfd_scipy(
@@ -710,19 +855,26 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                     use_1bit=p['use_1bit'],
                     fft_len=p['fft_len'],
                     ownership_limits=ownership,
-                    return_per_channel=True,
+                    return_per_channel=False,
                     log=self.logger,
+                    **common_v02_kwargs,
                 )
 
+        # Units-scale check runs once per looper execution (avoiding daily log spam)
+        self._scale_mismatch_checked = True
+
         n_win_hits = 0
-        for res in scan_res.values():
+        n_win_rej = 0
+        for tid, res in scan_res.items():
             if res.detections:
                 self._all_detections.extend(res.detections)
                 n_win_hits += len(res.detections)
+            if res.n_amp_rejected:
+                self._amp_rejected_by_tpl[tid] = self._amp_rejected_by_tpl.get(tid, 0) + int(res.n_amp_rejected)
+                n_win_rej += int(res.n_amp_rejected)
 
-        if bool(self.pref_manager.get_value('generate_plots')):
-            top_k = int(self.pref_manager.get_value('top_k_plot_snippets') or 0)
-            self._capture_top_k_snippets(stream, scan_res, top_k=top_k)
+        if win_snippets:
+            self._merge_window_snippets_into_heap(win_snippets, top_k=top_k)
 
         self._window_count += 1
         win_label = (
@@ -730,9 +882,10 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             if ownership is not None
             else f"window #{self._window_count}"
         )
+        rej_str = f", amp-rej={n_win_rej}" if n_win_rej > 0 else ""
         self.logger.info(
-            "[MatchFilter] %s | +%d hits (total raw=%d) | %.2f s",
-            win_label, n_win_hits, len(self._all_detections), time.time() - t_wall,
+            "[MatchFilter] %s | +%d hits%s (total raw=%d) | %.2f s",
+            win_label, n_win_hits, rej_str, len(self._all_detections), time.time() - t_wall,
         )
 
     def _resolve_output_dir(self) -> str:
@@ -747,14 +900,20 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
         return os.path.join(os.path.abspath(base), 'matchfilter')
 
     def _build_summary_rows(self, dedup_dets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        ''' Build O(M) single-pass per-template summary rows matching ``MF_SUMMARY_CSV_COLS``. '''
         assert self._template_bank is not None
+        by_tid: Dict[str, List[Dict[str, Any]]] = {}
+        for d in dedup_dets:
+            by_tid.setdefault(str(d['template_id']), []).append(d)
+
         rows: List[Dict[str, Any]] = []
         for entry in self._template_bank.entries:
-            sub = [d for d in dedup_dets if d['template_id'] == entry.template_id]
+            sub = by_tid.get(entry.template_id, [])
             n_tot = len(sub)
             n_known = sum(1 for d in sub if bool(d.get('is_known_event', False)))
             n_new = n_tot - n_known
             scores = [float(d['score']) for d in sub]
+            amps = [float(d['median_peak_amp']) for d in sub if np.isfinite(d.get('median_peak_amp', np.nan))]
             dmls = [float(d['delta_ml']) for d in sub if np.isfinite(d.get('delta_ml', np.nan))]
             b = self._basis_cache.get(entry.template_id)
             rows.append({
@@ -767,8 +926,10 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                 'n_total_detections': n_tot,
                 'n_known_detections': n_known,
                 'n_new_detections': n_new,
+                'n_amp_rejected': int(self._amp_rejected_by_tpl.get(entry.template_id, 0)),
                 'max_score': round(float(max(scores)), 4) if scores else float('nan'),
                 'median_score': round(float(np.median(scores)), 4) if scores else float('nan'),
+                'median_peak_amp': float(np.median(amps)) if amps else float('nan'),
                 'min_delta_ml': round(float(min(dmls)), 3) if dmls else float('nan'),
                 'max_delta_ml': round(float(max(dmls)), 3) if dmls else float('nan'),
             })
@@ -783,24 +944,31 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
         os.makedirs(out_dir, exist_ok=True)
         p = self._effective_params
 
-        # Global cross-window & cross-template deduplication
+        # 1. Global O(N log N) cross-window & cross-template deduplication
         dedup_dets = deduplicate_detections_per_template(
             self._all_detections, trig_int_sec=float(p.get('trig_int_sec', 5.0))
         )
         annotate_best_template(dedup_dets, trig_int_sec=float(p.get('trig_int_sec', 5.0)))
+
+        # 2. Optional Episode / Burst clustering (stamps episode_id onto dedup_dets
+        #    BEFORE CSV, plots, ResultBag, and SQL EventCatalog export!)
+        export_episodes = bool(p.get('export_burst_episodes', False))
+        episodes: List[Dict[str, Any]] = []
+        if export_episodes and dedup_dets:
+            episodes = summarize_detection_episodes(
+                dedup_dets,
+                grouping=str(p.get('episode_grouping', 'per_template')),
+                max_gap_sec=float(p.get('episode_max_gap_sec', 120.0)),
+                min_events=int(p.get('episode_min_events', 5)),
+                stamp_detections=True,
+            )
+
         summary_rows = self._build_summary_rows(dedup_dets)
 
-        # Write CSVs & run config JSON
-        det_cols = [
-            'detection_time_utc', 'template_id', 'detection_mode', 'backend',
-            'score', 'mad_ratio', 'threshold_used', 'n_chans_active',
-            'n_chans_template', 'rel_amp_ratio', 'delta_ml',
-            'is_known_event', 'is_best_template', 'best_template_id',
-            'sub_sample_shift_s', 'per_channel_scores',
-        ]
+        # 3. Write CSVs & run config JSON
         det_csv = os.path.join(out_dir, 'mf_detections.csv')
         with open(det_csv, 'w', encoding='utf-8', newline='') as fp:
-            w = csv.DictWriter(fp, fieldnames=det_cols, extrasaction='ignore')
+            w = csv.DictWriter(fp, fieldnames=list(MF_DETECTION_CSV_COLS), extrasaction='ignore')
             w.writeheader()
             for row in dedup_dets:
                 w.writerow(row)
@@ -808,9 +976,17 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
         sum_csv = os.path.join(out_dir, 'mf_template_summary.csv')
         if summary_rows:
             with open(sum_csv, 'w', encoding='utf-8', newline='') as fp:
-                w = csv.DictWriter(fp, fieldnames=list(summary_rows[0].keys()))
+                w = csv.DictWriter(fp, fieldnames=list(MF_SUMMARY_CSV_COLS), extrasaction='ignore')
                 w.writeheader()
                 for row in summary_rows:
+                    w.writerow(row)
+
+        if export_episodes:
+            ep_csv = os.path.join(out_dir, 'mf_burst_episodes.csv')
+            with open(ep_csv, 'w', encoding='utf-8', newline='') as fp:
+                w = csv.DictWriter(fp, fieldnames=list(MF_EPISODE_CSV_COLS), extrasaction='ignore')
+                w.writeheader()
+                for row in episodes:
                     w.writerow(row)
 
         cfg_json = os.path.join(out_dir, 'mf_run_config.json')
@@ -822,13 +998,15 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                     'n_templates': len(self._template_bank),
                     'n_detections_total': len(dedup_dets),
                     'n_detections_new': sum(1 for d in dedup_dets if not d.get('is_known_event')),
+                    'n_amp_rejected_total': int(sum(self._amp_rejected_by_tpl.values())),
+                    'n_episodes': len(episodes),
                 },
                 fp,
                 indent=2,
                 sort_keys=True,
             )
 
-        # Headless OO diagnostic PNGs
+        # 4. Headless OO diagnostic PNGs (main thread only)
         if bool(self.pref_manager.get_value('generate_plots')):
             plots_dir = os.path.join(out_dir, 'plots')
             os.makedirs(plots_dir, exist_ok=True)
@@ -843,6 +1021,7 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                     dedup_dets,
                     os.path.join(plots_dir, 'mf_timeline.png'),
                     title=f"Matched-Filter Timeline ({p['detection_mode']} / {p['backend']})",
+                    episodes=episodes if export_episodes else None,
                 )
                 plot_score_histogram(
                     dedup_dets,
@@ -854,7 +1033,7 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                         snips = [(it[0], it[2], it[3]) for it in heap]
                         plot_top_detection_overlays(entry, snips, plots_dir)
 
-        # Native pSysmon ResultBag
+        # 5. Native pSysmon ResultBag
         if bool(self.pref_manager.get_value('export_result_bag')):
             publish_mf_results(
                 detections=dedup_dets,
@@ -862,9 +1041,10 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
                 result_bag=self.result_bag,
                 origin_name=self.name,
                 origin_resource=origin_resource,
+                episodes=episodes if (export_episodes and episodes) else None,
             )
 
-        # Dedicated SQL EventCatalog export
+        # 6. Dedicated SQL EventCatalog export (carries ep_0001 tag when episodes enabled)
         if bool(self.pref_manager.get_value('export_psysmon_event_catalog')) and dedup_dets:
             cat_name = str(self.pref_manager.get_value('psysmon_output_catalog_name') or '').strip()
             if not cat_name:
@@ -886,9 +1066,11 @@ class MatchedFilterDetectorNode(package_nodes.LooperCollectionChildNode):
             )
 
         self.logger.info(
-            "MatchedFilterDetectorNode finished: %d deduplicated detections (%d new) -> %s",
+            "MatchedFilterDetectorNode finished: %d deduplicated detections (%d new, %d amp-rej%s) -> %s",
             len(dedup_dets),
             sum(1 for d in dedup_dets if not d.get('is_known_event')),
+            int(sum(self._amp_rejected_by_tpl.values())),
+            f", {len(episodes)} episodes" if export_episodes else "",
             out_dir,
         )
         self._reset_runtime_state()
